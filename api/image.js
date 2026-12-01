@@ -304,110 +304,65 @@ ${safePrompt}
     // 🔁 PIPELINE (Stability → OpenAI)
     // ======================================================
     global.__tubexPending[key] = (async () => {
-
-
-// ===============================
-// 🥈 STABILITY (ECONÔMICO + SEM LOOP)
-// ===============================
-try {
-
-  console.log("🎨 Stability tentativa...");
-
-  const r = await fetch(
-    "https://api.stability.ai/v2beta/stable-image/generate/core",
-    {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${process.env.STABILITY_API_KEY}`,
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-prompt: enhancedPrompt.trim(),
-        output_format: "png",
-        aspect_ratio: "16:9",
-        samples: quantidade // 🔥 1 request gera tudo
-      })
-    }
-  );
-
-  const data = await r.json();
-
-  if (!r.ok) {
-    console.error("❌ Stability erro:", data);
-    throw new Error(data?.message || "stability_fail");
-  }
-
-  // ======================================================
-  // 🔥 NORMALIZAÇÃO CORRETA
-  // ======================================================
-  const images = (data?.images || [])
-    .map(img => `data:image/png;base64,${img}`)
-    .filter(Boolean);
-
-  if (!images.length) {
-    console.warn("⚠️ Stability retornou vazio:", data);
-    throw new Error("stability_empty");
-  }
-
-  console.log("✅ Stability OK:", images.length, "imagens");
-
-  // ======================================================
-  // ⚡ CACHE
-  // ======================================================
-  global.__tubexCache[key] = images;
-
-  return images;
-
-} catch (e) {
-  console.warn("⚠️ Stability falhou → tentando OpenAI", e.message);
-}
- 
+      const fails = [];
 
       // ===============================
-      // 🥈 OPENAI (fallback premium)
+      // 🥇 STABILITY (econômico)
+      // v4.4.37: a API v2beta só aceita multipart/form-data e devolve
+      // "image" (uma imagem). Antes ia JSON e lia "images": falhava sempre.
+      // ===============================
+      if (process.env.STABILITY_API_KEY) {
+        try {
+          const images = [];
+          for (let i = 0; i < quantidade; i++) {
+            images.push(await tubexStabilityText(tubexShortPrompt(safePrompt)));
+          }
+          console.log("✅ Stability OK:", images.length);
+          global.__tubexCache[key] = images;
+          return images;
+        } catch (e) {
+          fails.push("stability=" + e.message);
+          console.warn("⚠️ Stability falhou → tentando OpenAI", e.message);
+        }
+      } else {
+        fails.push("stability=sem_chave");
+      }
+
+      // ===============================
+      // 🥈 OPENAI
       // ===============================
       try {
-
-        console.log("🎨 OpenAI tentativa...");
-
         const r = await fetch("https://api.openai.com/v1/images/generations", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             "Authorization": `Bearer ${process.env.OPENAI_API_KEY}`
           },
-         body: JSON.stringify({
-  model: "gpt-image-1",
-  prompt: enhancedPrompt.trim(),
-  size: "1536x1024",
-  n: quantidade
-})
+          body: JSON.stringify({
+            model: process.env.TUBEX_THUMB_MODEL || "gpt-image-1",
+            prompt: enhancedPrompt.trim(),
+            size: "1536x1024",
+            quality: process.env.TUBEX_THUMB_QUALITY || "medium",
+            output_format: "jpeg",
+            output_compression: 85,
+            n: quantidade
+          })
         });
-
-        const data = await r.json();
-
-        if (!r.ok) throw new Error(data?.error?.message || "openai_fail");
-
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(`http_${r.status} ${data?.error?.code || ""} ${data?.error?.message || ""}`.trim());
         const images = (data.data || [])
-          .map(img => img?.b64_json
-            ? `data:image/png;base64,${img.b64_json}`
-            : null
-          )
+          .map(img => img?.b64_json ? `data:image/jpeg;base64,${img.b64_json}` : null)
           .filter(Boolean);
-
         if (!images.length) throw new Error("openai_empty");
-
         console.log("✅ OpenAI OK");
-
         global.__tubexCache[key] = images;
         return images;
-
       } catch (e) {
-
-        console.warn("⚠️ OpenAI falhou → fallback Stability", e.message);
-throw new Error("all_engines_failed");
-
+        fails.push("openai=" + e.message);
+        console.error("❌ todas as IAs falharam:", fails.join(" | "));
+        const err = new Error("all_engines_failed");
+        err.detail = tubexClean(fails.join(" | "), 300);
+        throw err;
       }
 
 })(); // 🔥 FECHA O PIPELINE
@@ -435,13 +390,14 @@ throw new Error("all_engines_failed");
 
     return res.status(500).json({
       success: false,
-      error: err.message || "internal_error"
+      error: err.message || "internal_error",
+      detail: err.detail || ""
     });
   }
 }
 
 // ======================================================
-// 🖼️ v4.4.35 — GERAÇÃO A PARTIR DE IMAGEM (OpenAI images/edits)
+// 🖼️ v4.4.35 — GERAÇÃO A PARTIR DE IMAGEM (OpenAI images/edits → Stability)
 // Custo: 1 imagem por pedido, qualidade "medium", saída JPEG (resposta
 // menor e menos CPU para serializar). A imagem de entrada já chega em
 // 1280x720 JPEG da extensão; aqui só decodifica o base64 e repassa.
@@ -535,49 +491,125 @@ async function handleImageMode(req, res, body, mode, email) {
   const finalPrompt = tubexThumbPrompt(mode, body.prompt, body.title);
   global.__tubexImgBusy[who] = Date.now();
 
+  const fails = [];
   try {
-    const form = new FormData();
-    form.append("model", process.env.TUBEX_THUMB_MODEL || "gpt-image-1");
-    form.append("prompt", finalPrompt.slice(0, 3800));
-    form.append("image", new Blob([img.buf], { type: img.type }), `thumb.${img.ext}`);
-    form.append("size", "1536x1024");
-    form.append("quality", process.env.TUBEX_THUMB_QUALITY || "medium");
-    form.append("input_fidelity", "high");
-    form.append("output_format", "jpeg");
-    form.append("output_compression", "85");
-    form.append("n", "1");
-
-    const r = await fetch("https://api.openai.com/v1/images/edits", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
-      body: form
-    });
-    const data = await r.json().catch(() => ({}));
-
-    if (!r.ok) {
-      const msg = String(data?.error?.message || "");
-      const code = String(data?.error?.code || "");
-      console.error("❌ OpenAI edits:", r.status, code, msg.slice(0, 200));
-      if (/safety|moderation|content_policy/i.test(code + " " + msg)) {
-        return res.status(400).json({ success: false, error: "safety_blocked" });
+    // 1) OpenAI images/edits (melhor para manter o rosto e escrever texto)
+    try {
+      const images = await tubexOpenAIEdit(img, finalPrompt);
+      console.log("✅ thumb", mode, "openai ok");
+      return res.status(200).json({ success: true, images, mode, engine: "openai" });
+    } catch (e) {
+      fails.push("openai=" + e.message);
+      console.error("❌ OpenAI edits:", e.message);
+      if (/safety|moderation|content_policy/i.test(e.message)) {
+        return res.status(400).json({ success: false, error: "safety_blocked", detail: tubexClean(e.message, 200) });
       }
-      if (r.status === 429) return res.status(429).json({ success: false, error: "rate_limit" });
-      return res.status(502).json({ success: false, error: "generation_failed" });
     }
 
-    const images = (data?.data || [])
-      .map(x => x?.b64_json ? `data:image/jpeg;base64,${x.b64_json}` : null)
-      .filter(Boolean);
+    // 2) Stability image-to-image (não escreve texto tão bem, mas não exige
+    //    verificação da organização na OpenAI)
+    if (process.env.STABILITY_API_KEY) {
+      try {
+        const strength = { improve: 0.55, frame: 0.6, edit: 0.4, prompt: 0.75 }[mode] || 0.55;
+        const image = await tubexStabilityImg2Img(img, tubexShortPrompt(`${body.title ? body.title + ". " : ""}${body.prompt}`), strength);
+        console.log("✅ thumb", mode, "stability ok");
+        return res.status(200).json({ success: true, images: [image], mode, engine: "stability" });
+      } catch (e) {
+        fails.push("stability=" + e.message);
+        console.error("❌ Stability img2img:", e.message);
+      }
+    } else {
+      fails.push("stability=sem_chave");
+    }
 
-    if (!images.length) return res.status(502).json({ success: false, error: "no_images" });
-
-    console.log("✅ thumb", mode, "ok");
-    return res.status(200).json({ success: true, images, mode });
+    return res.status(502).json({ success: false, error: "image_engines_failed", detail: tubexClean(fails.join(" | "), 300) });
 
   } catch (err) {
     console.error("💥 thumb image mode:", err?.message);
-    return res.status(500).json({ success: false, error: "internal_error" });
+    return res.status(500).json({ success: false, error: "internal_error", detail: tubexClean(err?.message, 200) });
   } finally {
     delete global.__tubexImgBusy[who];
   }
+}
+
+
+// ======================================================
+// 🔧 v4.4.37 — chamadas às IAs de imagem
+// ======================================================
+
+function tubexShortPrompt(text) {
+  // Stability não segue instruções longas: prompt curto e visual.
+  return tubexClean(`${text}. Professional YouTube thumbnail, 16:9, bold composition, one clear subject, high contrast, vivid saturated colors, sharp focus, dramatic lighting, clean background`, 1800);
+}
+
+async function tubexReadError(r) {
+  const raw = await r.text().catch(() => "");
+  let msg = raw;
+  try {
+    const j = JSON.parse(raw);
+    msg = j?.error?.message || j?.message || (Array.isArray(j?.errors) ? j.errors.join("; ") : "") || j?.name || raw;
+    if (j?.error?.code) msg = `${j.error.code}: ${msg}`;
+  } catch {}
+  return `http_${r.status} ${tubexClean(msg, 220)}`.trim();
+}
+
+async function tubexOpenAIEdit(img, prompt) {
+  if (!process.env.OPENAI_API_KEY) throw new Error("sem_chave");
+  const form = new FormData();
+  form.append("model", process.env.TUBEX_THUMB_MODEL || "gpt-image-1");
+  form.append("prompt", String(prompt).slice(0, 3800));
+  form.append("image", new Blob([img.buf], { type: img.type }), `thumb.${img.ext}`);
+  form.append("size", "1536x1024");
+  form.append("quality", process.env.TUBEX_THUMB_QUALITY || "medium");
+  form.append("input_fidelity", "high");
+  form.append("output_format", "jpeg");
+  form.append("output_compression", "85");
+  form.append("n", "1");
+  const r = await fetch("https://api.openai.com/v1/images/edits", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+    body: form
+  });
+  if (!r.ok) throw new Error(await tubexReadError(r));
+  const data = await r.json().catch(() => ({}));
+  const images = (data?.data || []).map(x => x?.b64_json ? `data:image/jpeg;base64,${x.b64_json}` : null).filter(Boolean);
+  if (!images.length) throw new Error("openai_empty");
+  return images;
+}
+
+async function tubexStabilityText(prompt) {
+  const form = new FormData();
+  form.append("prompt", prompt);
+  form.append("aspect_ratio", "16:9");
+  form.append("output_format", "jpeg");
+  const r = await fetch("https://api.stability.ai/v2beta/stable-image/generate/core", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${process.env.STABILITY_API_KEY}`, Accept: "application/json" },
+    body: form
+  });
+  if (!r.ok) throw new Error(await tubexReadError(r));
+  const data = await r.json().catch(() => ({}));
+  if (data?.finish_reason === "CONTENT_FILTERED") throw new Error("safety_filtered");
+  if (!data?.image) throw new Error("stability_empty");
+  return `data:image/jpeg;base64,${data.image}`;
+}
+
+async function tubexStabilityImg2Img(img, prompt, strength) {
+  const form = new FormData();
+  form.append("image", new Blob([img.buf], { type: img.type }), `thumb.${img.ext}`);
+  form.append("prompt", prompt);
+  form.append("mode", "image-to-image");
+  form.append("strength", String(strength));
+  form.append("model", process.env.TUBEX_STABILITY_MODEL || "sd3.5-large-turbo");
+  form.append("output_format", "jpeg");
+  const r = await fetch("https://api.stability.ai/v2beta/stable-image/generate/sd3", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${process.env.STABILITY_API_KEY}`, Accept: "application/json" },
+    body: form
+  });
+  if (!r.ok) throw new Error(await tubexReadError(r));
+  const data = await r.json().catch(() => ({}));
+  if (data?.finish_reason === "CONTENT_FILTERED") throw new Error("safety_filtered");
+  if (!data?.image) throw new Error("stability_empty");
+  return `data:image/jpeg;base64,${data.image}`;
 }

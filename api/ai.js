@@ -163,6 +163,10 @@ if (
 
 }
 
+// v4.4.31: Coach e Tradução em lote mandam dados maiores que 2000 caracteres.
+const tubexLongPrompt = (tipo === "growth_coach" || tipo === "translate_metadata")
+  ? String(body?.prompt || "").slice(0, tipo === "translate_metadata" ? 12000 : 6000)
+  : "";
 prompt = prompt ? String(prompt).slice(0, 2000) : "";
 
     // ======================================================
@@ -3123,6 +3127,49 @@ Responda em português do Brasil, com seções curtas e recomendações prática
 }
 
 // ======================================================
+// 🧭 v4.4.31 — COACH DE CRESCIMENTO (plano semanal)
+// ======================================================
+if (tipo === "growth_coach") {
+  finalPrompt = `
+Monte o PLANO SEMANAL deste canal do YouTube usando SOMENTE os dados abaixo. Seja específico para este canal: cite títulos, números e metas recebidos. Nada genérico que serviria para qualquer canal.
+
+DADOS DO CANAL E METAS:
+${tubexLongPrompt}
+
+Responda exclusivamente com JSON válido neste formato:
+{
+  "foco": "frase curta com o foco principal da semana",
+  "diagnostico": "2 a 3 frases sobre o momento do canal, citando números recebidos",
+  "dias": [
+    {"dia": "Segunda", "tarefa": "ação concreta", "tipo": "publicar|gravar|roteiro|otimizar|analisar|comunidade|descanso", "detalhe": "como fazer, 1 a 2 frases"}
+  ],
+  "ideias": [{"titulo": "título de vídeo sugerido", "porque": "ligação com um dado recebido"}],
+  "metas": [{"meta": "texto da meta", "acao": "o que fazer nesta semana para avançar"}],
+  "alerta": "um risco ou erro a evitar nesta semana, ou string vazia"
+}
+Regras: 7 itens em "dias" (Segunda a Domingo), respeitando a frequência de publicação informada; 3 itens em "ideias"; um item em "metas" para cada meta recebida (se não houver metas, sugira 2). Não invente métricas. Português do Brasil.
+`;
+}
+
+// ======================================================
+// 🌐 v4.4.31 — TRADUÇÃO DE TÍTULO E DESCRIÇÃO EM LOTE
+// ======================================================
+if (tipo === "translate_metadata") {
+  finalPrompt = `
+Traduza o título e a descrição de um vídeo do YouTube para os idiomas pedidos.
+
+${tubexLongPrompt}
+
+Regras:
+- Tradução natural e nativa, adaptada ao público de cada idioma (não literal palavra por palavra), mantendo o sentido e a palavra-chave principal.
+- Título com no máximo 100 caracteres.
+- Descrição com no máximo 5000 caracteres. Preserve quebras de linha, links, @menções, #hashtags, timestamps (00:00) e emojis exatamente onde estão. Não traduza URLs nem nomes de marca.
+- Não acrescente nem remova informação.
+Responda exclusivamente com JSON válido: {"translations": {"<código do idioma>": {"title": "...", "description": "..."}}}
+`;
+}
+
+// ======================================================
 // ❌ INVALID TYPE
 // ======================================================
 
@@ -3281,6 +3328,8 @@ const cached = global.__tubexCache.get(cacheKey);
 
 // TTL por tipo
 const TTL = {
+  growth_coach: 0,
+  translate_metadata: 0,
   // Reevaluate every title request; never reuse a previous title's score.
   title_score: 0,
   diagnosis: 6,
@@ -3540,6 +3589,14 @@ if (tipo === "outliers_ideas") {
   systemPrompt = `Você é um diretor editorial especialista em títulos de YouTube, psicologia do clique e coerência factual. Preserve o peso emocional, a curiosidade e a promessa do título de referência, mas gere descobertas novas. Valide a lógica de cada título. Nunca misture métricas ou regras incompatíveis: Shorts não contam para as 4.000 horas públicas de exibição do caminho de monetização por horas. Não invente fatos nem prometa resultados não sustentados. Evite fórmulas genéricas. Responda em português brasileiro com Markdown simples.`;
 }
 
+if (tipo === "growth_coach") {
+  systemPrompt = `Você é um coach de crescimento de canais do YouTube. Use somente os dados recebidos, nunca invente métricas, e transforme as metas do criador em tarefas diárias realistas. Responda exclusivamente JSON válido.`;
+}
+
+if (tipo === "translate_metadata") {
+  systemPrompt = `Você é um tradutor profissional e especialista em SEO internacional para YouTube. Responda exclusivamente JSON válido, sem markdown.`;
+}
+
 if (tipo === "outlier_analysis") {
   systemPrompt = `Você é um analista de desempenho de vídeos do YouTube. Use somente os dados recebidos, não invente métricas nem alegue conhecer elementos visuais que não foram fornecidos. Diferencie observações de hipóteses e responda em português do Brasil com recomendações práticas.`;
 }
@@ -3689,6 +3746,14 @@ const maxTokens =
 
 ? 8000
 
+    : tipo === "growth_coach"
+
+        ? 2600
+
+    : tipo === "translate_metadata"
+
+        ? 9000
+
     : tipo === "niche"
 
         ? 800
@@ -3716,7 +3781,11 @@ tipo === "script_generator" ||
 
 tipo === "video_analysis" ||
 
-tipo === "title_score";
+tipo === "title_score" ||
+
+tipo === "growth_coach" ||
+
+tipo === "translate_metadata";
 
 
 // ==========================================
@@ -3763,7 +3832,8 @@ const response = await fetch(
 
                 },
 
-                {
+                ...((tipo === "growth_coach" || tipo === "translate_metadata") ? [] : [
+{
 
                     role: "system",
 
@@ -3789,7 +3859,8 @@ Sempre escreva como uma consultoria premium.
 
 `
 
-                },
+                }
+                ]),
 
                 {
 

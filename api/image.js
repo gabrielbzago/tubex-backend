@@ -55,8 +55,19 @@ export default async function handler(req, res) {
       return res.status(401).json({ success: false, error: "unauthorized" });
     }
 
-    if (!prompt || prompt.length < 3) {
+    if (!prompt || typeof prompt !== "string" || prompt.length < 3) {
       return res.status(400).json({ success: false, error: "invalid_prompt" });
+    }
+
+    // ======================================================
+    // 🖼️ v4.4.35 — MODOS COM IMAGEM (Criador de thumbnails no Studio)
+    // improve = melhora a thumbnail atual | frame = parte de um frame
+    // edit = edita uma imagem gerada | prompt + image = conceito com o rosto
+    // Sem imagem, segue o fluxo antigo de texto (Stability → OpenAI).
+    // ======================================================
+    const mode = String(body.mode || "").toLowerCase();
+    if (body.image && ["improve", "frame", "edit", "prompt"].includes(mode)) {
+      return handleImageMode(req, res, body, mode, email);
     }
 
    
@@ -404,9 +415,14 @@ throw new Error("all_engines_failed");
     // ======================================================
     // 📤 RESPONSE FINAL (FORA DO PIPELINE)
     // ======================================================
-    const images = await global.__tubexPending[key];
-
-    delete global.__tubexPending[key];
+    let images;
+    try {
+      images = await global.__tubexPending[key];
+    } finally {
+      // antes ficava preso quando a geração falhava e o mesmo prompt
+      // respondia "processing" para sempre nesta instância
+      delete global.__tubexPending[key];
+    }
 
     return res.status(200).json({
       success: true,
@@ -421,5 +437,147 @@ throw new Error("all_engines_failed");
       success: false,
       error: err.message || "internal_error"
     });
+  }
+}
+
+// ======================================================
+// 🖼️ v4.4.35 — GERAÇÃO A PARTIR DE IMAGEM (OpenAI images/edits)
+// Custo: 1 imagem por pedido, qualidade "medium", saída JPEG (resposta
+// menor e menos CPU para serializar). A imagem de entrada já chega em
+// 1280x720 JPEG da extensão; aqui só decodifica o base64 e repassa.
+// ======================================================
+
+const TUBEX_IMG_MAX_BYTES = 2_500_000;
+
+function tubexImageRateLimit(key) {
+  // anti-abuso por instância: no máximo 4 gerações por minuto por conta
+  global.__tubexImgRate = global.__tubexImgRate || {};
+  const now = Date.now();
+  const list = (global.__tubexImgRate[key] || []).filter(t => now - t < 60000);
+  if (list.length >= 4) { global.__tubexImgRate[key] = list; return false; }
+  list.push(now);
+  global.__tubexImgRate[key] = list;
+  const keys = Object.keys(global.__tubexImgRate);
+  if (keys.length > 500) keys.slice(0, keys.length - 500).forEach(k => delete global.__tubexImgRate[k]);
+  return true;
+}
+
+function tubexDecodeDataUrl(dataUrl) {
+  const m = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ""));
+  if (!m) return null;
+  const buf = Buffer.from(m[2], "base64");
+  if (!buf.length) return null;
+  const type = m[1] === "image/jpg" ? "image/jpeg" : m[1];
+  return { buf, type, ext: type === "image/png" ? "png" : type === "image/webp" ? "webp" : "jpg" };
+}
+
+function tubexClean(text, max) {
+  return String(text || "").replace(/[\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+function tubexThumbPrompt(mode, prompt, title) {
+  const t = tubexClean(title, 120);
+  const user = tubexClean(prompt, 500);
+  const extra = user.replace(/^.*?Pedido extra:\s*/i, "");
+  const hasExtra = /Pedido extra:/i.test(user);
+
+  const common = `
+RULES FOR A HIGH-CTR YOUTUBE THUMBNAIL (16:9):
+- One clear focal point. If there is a person, keep the exact same person: identical face, identity, skin tone, hair, glasses, beard and clothing. Never replace or beautify the face into someone else.
+- Make the face large and expressive, well lit, with a subtle rim light separating it from the background.
+- Short headline: at most 4 words, huge bold condensed sans-serif, white or yellow with thick dark outline or shadow, perfectly spelled, in the same language as the video title (Brazilian Portuguese unless the title is in another language). No paragraphs, no small text.
+- Strong contrast between subject and background, saturated complementary colors, clean and simplified background.
+- At most one simple graphic element that reinforces the topic (arrow, icon, before/after, number).
+- Keep important elements away from the bottom-right corner (YouTube timestamp) and from the edges.
+- Readable on a phone at small size. No watermarks, no fake YouTube interface, no logos of other brands.`.trim();
+
+  if (mode === "improve") {
+    return `Redesign this existing YouTube thumbnail to get the highest possible click-through rate, keeping the same topic and promise of the video.
+Video title: "${t}"
+${hasExtra ? `Creator's extra request: ${extra}\n` : ""}Keep what already works (same person, same subject, same message) and fix what lowers CTR: clutter, weak contrast, small or long text, dull colors, unclear focal point.
+${common}`;
+  }
+  if (mode === "frame") {
+    return `Turn this frame from the video into a professional, high-CTR YouTube thumbnail.
+Video title: "${t}"
+${hasExtra ? `Creator's extra request: ${extra}\n` : ""}Use the person and scene from the frame. Cut out and enhance the main subject, improve lighting and sharpness, replace a messy background with a cleaner, more dramatic one related to the topic, and add a short headline derived from the title.
+${common}`;
+  }
+  if (mode === "edit") {
+    return `Edit this YouTube thumbnail. Apply only this change and keep everything else identical (same person, same layout, same text unless the change asks otherwise):
+${user}
+Keep it a 16:9 YouTube thumbnail, sharp and readable on a phone.`;
+  }
+  // prompt + referência (rosto do criador)
+  return `Create a new YouTube thumbnail following the creator's description below. The reference image shows the creator: use this exact same person (identical face and identity) as the main person when the description includes a person or does not say otherwise.
+Video title: "${t}"
+Creator's description: ${user}
+${common}`;
+}
+
+async function handleImageMode(req, res, body, mode, email) {
+  const ip = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() || "ip";
+  const who = email && email !== "guest" ? `e:${String(email).toLowerCase()}` : `i:${ip}`;
+
+  const img = tubexDecodeDataUrl(body.image);
+  if (!img) return res.status(400).json({ success: false, error: "invalid_image" });
+  if (img.buf.length > TUBEX_IMG_MAX_BYTES) return res.status(413).json({ success: false, error: "image_too_large" });
+
+  // um pedido por conta de cada vez (o clique repetido não gera 2x)
+  global.__tubexImgBusy = global.__tubexImgBusy || {};
+  if (global.__tubexImgBusy[who] && Date.now() - global.__tubexImgBusy[who] < 150000) {
+    return res.status(202).json({ success: false, error: "processing" });
+  }
+  if (!tubexImageRateLimit(who)) {
+    return res.status(429).json({ success: false, error: "rate_limit" });
+  }
+
+  const finalPrompt = tubexThumbPrompt(mode, body.prompt, body.title);
+  global.__tubexImgBusy[who] = Date.now();
+
+  try {
+    const form = new FormData();
+    form.append("model", process.env.TUBEX_THUMB_MODEL || "gpt-image-1");
+    form.append("prompt", finalPrompt.slice(0, 3800));
+    form.append("image", new Blob([img.buf], { type: img.type }), `thumb.${img.ext}`);
+    form.append("size", "1536x1024");
+    form.append("quality", process.env.TUBEX_THUMB_QUALITY || "medium");
+    form.append("input_fidelity", "high");
+    form.append("output_format", "jpeg");
+    form.append("output_compression", "85");
+    form.append("n", "1");
+
+    const r = await fetch("https://api.openai.com/v1/images/edits", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+      body: form
+    });
+    const data = await r.json().catch(() => ({}));
+
+    if (!r.ok) {
+      const msg = String(data?.error?.message || "");
+      const code = String(data?.error?.code || "");
+      console.error("❌ OpenAI edits:", r.status, code, msg.slice(0, 200));
+      if (/safety|moderation|content_policy/i.test(code + " " + msg)) {
+        return res.status(400).json({ success: false, error: "safety_blocked" });
+      }
+      if (r.status === 429) return res.status(429).json({ success: false, error: "rate_limit" });
+      return res.status(502).json({ success: false, error: "generation_failed" });
+    }
+
+    const images = (data?.data || [])
+      .map(x => x?.b64_json ? `data:image/jpeg;base64,${x.b64_json}` : null)
+      .filter(Boolean);
+
+    if (!images.length) return res.status(502).json({ success: false, error: "no_images" });
+
+    console.log("✅ thumb", mode, "ok");
+    return res.status(200).json({ success: true, images, mode });
+
+  } catch (err) {
+    console.error("💥 thumb image mode:", err?.message);
+    return res.status(500).json({ success: false, error: "internal_error" });
+  } finally {
+    delete global.__tubexImgBusy[who];
   }
 }

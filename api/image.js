@@ -96,7 +96,11 @@ if (typeof n === "number" && n > 1 && n <= 3) {
      // ======================================================
     // 🧠 NORMALIZA
     // ======================================================
-    const safePrompt = prompt.trim().replace(/\s+/g, " ").slice(0, 400);
+    const rawPrompt = String(prompt || "").trim();
+const creatorRequest = tubexExtractCreatorRequest(rawPrompt);
+const safePrompt = (creatorRequest
+  ? "CREATOR'S EXACT REQUEST (highest priority): " + creatorRequest + ". Do not replace the requested subject or add PIX, payments, money, QR codes, or unrelated brands unless requested. "
+  : "") + tubexClean(rawPrompt, 2200);
 
 // ======================================================
 // 🎯 DETECTOR DE CENA
@@ -436,45 +440,42 @@ function tubexDecodeDataUrl(dataUrl) {
 function tubexClean(text, max) {
   return String(text || "").replace(/[\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
 }
+function tubexExtractCreatorRequest(text) {
+  const raw = String(text || "");
+  const exact = raw.match(/IDEIA EXATA DO CRIADOR[^:\n]*:\s*["“]([^"”\n]+)["”]/i);
+  if (exact) return tubexClean(exact[1], 500);
+  const labelled = raw.match(/(?:Ideia do criador|Pedido adicional do criador|Pedido extra|Edição pedida|Creator's extra request)\s*:\s*([\s\S]*)$/i);
+  return labelled ? tubexClean(labelled[1], 500) : "";
+}
+
 
 function tubexThumbPrompt(mode, prompt, title) {
   const t = tubexClean(title, 120);
-  const user = tubexClean(prompt, 500);
-  const extra = user.replace(/^.*?Pedido extra:\s*/i, "");
-  const hasExtra = /Pedido extra:/i.test(user);
-
-  const common = `
-RULES FOR A HIGH-CTR YOUTUBE THUMBNAIL (16:9):
-- One clear focal point. If there is a person, keep the exact same person: identical face, identity, skin tone, hair, glasses, beard and clothing. Never replace or beautify the face into someone else.
-- Make the face large and expressive, well lit, with a subtle rim light separating it from the background.
-- Short headline: at most 4 words, huge bold condensed sans-serif, white or yellow with thick dark outline or shadow, perfectly spelled, in the same language as the video title (Brazilian Portuguese unless the title is in another language). No paragraphs, no small text.
-- Strong contrast between subject and background, saturated complementary colors, clean and simplified background.
-- At most one simple graphic element that reinforces the topic (arrow, icon, before/after, number).
-- Keep important elements away from the bottom-right corner (YouTube timestamp) and from the edges.
-- Readable on a phone at small size. No watermarks, no fake YouTube interface, no logos of other brands.`.trim();
+  const raw = String(prompt || "");
+  const creatorRequest = tubexExtractCreatorRequest(raw);
+  const user = tubexClean(raw, 2500);
+  const common = [
+    "Rules for a high-CTR YouTube thumbnail (16:9): one clear focal point, strong contrast, saturated but coherent colors, simple background, sharp and readable on a phone.",
+    "Use at most one short headline of up to four words, derived from the requested idea or video context; do not add unrelated wording.",
+    "Keep any provided person's identity unchanged. Never copy unrelated text, logos, payment screens, QR codes, or objects from a reference image."
+  ].join("\n");
 
   if (mode === "improve") {
-    return `Redesign this existing YouTube thumbnail to get the highest possible click-through rate, keeping the same topic and promise of the video.
-Video title: "${t}"
-${hasExtra ? `Creator's extra request: ${extra}\n` : ""}Keep what already works (same person, same subject, same message) and fix what lowers CTR: clutter, weak contrast, small or long text, dull colors, unclear focal point.
-${common}`;
+    return "Improve this existing thumbnail while keeping its subject and promise. Creator's exact additional request: " +
+      (creatorRequest || "keep the existing meaning") + "\nVideo title: " + t + "\nContext: " + user + "\n" + common;
   }
   if (mode === "frame") {
-    return `Turn this frame from the video into a professional, high-CTR YouTube thumbnail.
-Video title: "${t}"
-${hasExtra ? `Creator's extra request: ${extra}\n` : ""}Use the person and scene from the frame. Cut out and enhance the main subject, improve lighting and sharpness, replace a messy background with a cleaner, more dramatic one related to the topic, and add a short headline derived from the title.
-${common}`;
+    return "Turn the supplied video frame into a professional YouTube thumbnail. Preserve its actual scene and person; do not replace them. Creator's exact request: " +
+      (creatorRequest || user) + "\nVideo title: " + t + "\n" + common;
   }
   if (mode === "edit") {
-    return `Edit this YouTube thumbnail. Apply only this change and keep everything else identical (same person, same layout, same text unless the change asks otherwise):
-${user}
-Keep it a 16:9 YouTube thumbnail, sharp and readable on a phone.`;
+    return "Edit this thumbnail and apply only the creator's requested change: " + (creatorRequest || user) +
+      "\nKeep the rest identical. Keep 16:9, sharp, and phone-readable.";
   }
-  // prompt + referência (rosto do criador)
-  return `Create a new YouTube thumbnail following the creator's description below. The reference image shows the creator: use this exact same person (identical face and identity) as the main person when the description includes a person or does not say otherwise.
-Video title: "${t}"
-Creator's description: ${user}
-${common}`;
+  return "Create a new YouTube thumbnail. Follow the creator's exact requested subject literally; do not replace it with a similar-sounding word or an unrelated theme. Do not add PIX, payment, money, QR codes, logos, or interface elements unless requested.\n" +
+    "Creator's exact idea (highest priority): " + (creatorRequest || user) + "\n" +
+    "Video title (context only; never overrides the exact idea): " + t + "\n" +
+    "Additional video context: " + user + "\n" + common;
 }
 
 async function handleImageMode(req, res, body, mode, email) {

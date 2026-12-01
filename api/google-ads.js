@@ -206,6 +206,21 @@ async function serverAccessToken(config) {
   return __serverAccessToken.token;
 }
 const __serverResultCache = new Map();
+// Limite simples por IP no modo servidor (só conta consultas novas, não o cache).
+const SERVER_LIMIT_PER_HOUR = 60;
+const __serverIpUsage = new Map();
+function serverRateLimited(req) {
+  const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "unknown").split(",")[0].trim();
+  const now = Date.now();
+  const entry = __serverIpUsage.get(ip);
+  if (!entry || now - entry.start > 60 * 60 * 1000) {
+    __serverIpUsage.set(ip, { start: now, count: 1 });
+    if (__serverIpUsage.size > 5000) __serverIpUsage.delete(__serverIpUsage.keys().next().value);
+    return false;
+  }
+  entry.count++;
+  return entry.count > SERVER_LIMIT_PER_HOUR;
+}
 const SERVER_CACHE_MS = 12 * 60 * 60 * 1000;
 
 let __loginCustomerId = null; // definido por requisição no modo servidor
@@ -286,6 +301,9 @@ export default async function handler(req, res) {
       const cached = __serverResultCache.get(cacheKey);
       if (cached && Date.now() - cached.timestamp < SERVER_CACHE_MS) {
         return res.status(200).json(cached.data);
+      }
+      if (serverRateLimited(req)) {
+        return res.status(429).json({ success: false, error: "google_ads_rate_limited", message: "Muitas consultas de volume em pouco tempo. Tente novamente em alguns minutos." });
       }
       token = await serverAccessToken(serverConfig);
       __loginCustomerId = serverConfig.loginCustomerId;

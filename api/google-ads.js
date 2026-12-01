@@ -156,15 +156,71 @@ function contextualRelevance(seed, candidate) {
   return coverage * 10 + consecutive * 2 + phraseBonus;
 }
 
+// ======================================================
+// MODO SERVIDOR (conta Google Ads do TubeX)
+// Quando as variáveis abaixo existem na Vercel, todas as consultas usam a
+// conta Google Ads do próprio TubeX. Assim qualquer usuário recebe volumes,
+// mesmo sem ter conta Google Ads. Sem essas variáveis, o comportamento
+// antigo (token do usuário) continua igual.
+//   GOOGLE_ADS_CLIENT_ID, GOOGLE_ADS_CLIENT_SECRET, GOOGLE_ADS_REFRESH_TOKEN,
+//   GOOGLE_ADS_CUSTOMER_ID, GOOGLE_ADS_LOGIN_CUSTOMER_ID (opcional, MCC)
+// ======================================================
+function onlyDigits(value) {
+  return String(value || "").replace(/\D/g, "");
+}
+function serverAdsConfig() {
+  const clientId = String(process.env.GOOGLE_ADS_CLIENT_ID || "").trim();
+  const clientSecret = String(process.env.GOOGLE_ADS_CLIENT_SECRET || "").trim();
+  const refreshToken = String(process.env.GOOGLE_ADS_REFRESH_TOKEN || "").trim();
+  const customerId = onlyDigits(process.env.GOOGLE_ADS_CUSTOMER_ID);
+  const loginCustomerId = onlyDigits(process.env.GOOGLE_ADS_LOGIN_CUSTOMER_ID);
+  if (!clientId || !clientSecret || !refreshToken || !customerId) return null;
+  return { clientId, clientSecret, refreshToken, customerId, loginCustomerId: loginCustomerId || null };
+}
+let __serverAccessToken = null;
+async function serverAccessToken(config) {
+  if (__serverAccessToken && __serverAccessToken.expiresAt > Date.now() + 60000) {
+    return __serverAccessToken.token;
+  }
+  const response = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: config.clientId,
+      client_secret: config.clientSecret,
+      refresh_token: config.refreshToken,
+      grant_type: "refresh_token"
+    }).toString()
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || !payload.access_token) {
+    const error = new Error(`Falha ao renovar o acesso Google Ads do TubeX: ${payload.error_description || payload.error || response.status}`);
+    error.status = 502;
+    error.adsCode = "server_refresh_token_failed";
+    throw error;
+  }
+  __serverAccessToken = {
+    token: payload.access_token,
+    expiresAt: Date.now() + (Number(payload.expires_in) || 3000) * 1000
+  };
+  return __serverAccessToken.token;
+}
+const __serverResultCache = new Map();
+const SERVER_CACHE_MS = 12 * 60 * 60 * 1000;
+
+let __loginCustomerId = null; // definido por requisição no modo servidor
+
 async function adsFetch(path, token, body) {
   // OAuth access token + Google Cloud project's approved Google Ads API access.
   // Do not require GOOGLE_ADS_DEVELOPER_TOKEN: it was sunset on 2026-09-09.
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json"
+  };
+  if (__loginCustomerId) headers["login-customer-id"] = __loginCustomerId;
   const response = await fetch(`https://googleads.googleapis.com/${API_VERSION}/${path}`, {
     method: body ? "POST" : "GET",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json"
-    },
+    headers,
     ...(body ? { body: JSON.stringify(body) } : {})
   });
   const payload = await response.json().catch(() => ({}));
@@ -196,38 +252,6 @@ async function historicalMetrics(customerId, token, keywords) {
     includeAdultKeywords: false
   });
 }
-const adsRequestQueue = globalThis.__tubexAdsKeywordRequestQueue ||
-  (globalThis.__tubexAdsKeywordRequestQueue = new Map());
-const adsLastRequestAt = globalThis.__tubexAdsKeywordLastRequestAt ||
-  (globalThis.__tubexAdsKeywordLastRequestAt = new Map());
-async function throttledAdsRequest(customerId, requestFn) {
-  const key=String(customerId);
-  const previous=adsRequestQueue.get(key)||Promise.resolve();
-  let release;
-  const turn=new Promise(resolve=>{release=resolve;});
-  adsRequestQueue.set(key,turn);
-  await previous;
-  try {
-    for(let attempt=0;attempt<2;attempt++){
-      const wait=Math.max(0,1100-(Date.now()-(adsLastRequestAt.get(key)||0)));
-      if(wait)await new Promise(resolve=>setTimeout(resolve,wait));
-      try {
-        const result=await requestFn();
-        adsLastRequestAt.set(key,Date.now());
-        return result;
-      } catch(error) {
-        adsLastRequestAt.set(key,Date.now());
-        const throttled=Number(error?.status)===429||/RESOURCE_EXHAUSTED|rate.?limit/i.test(String(error?.adsCode||error?.message||''));
-        if(!throttled||attempt===1)throw error;
-        await new Promise(resolve=>setTimeout(resolve,1200));
-      }
-    }
-  } finally {
-    release();
-    if(adsRequestQueue.get(key)===turn)adsRequestQueue.delete(key);
-  }
-}
-
 async function keywordIdeas(customerId, token, keyword) {
   return adsFetch(`customers/${customerId}:generateKeywordIdeas`, token, {
     keywordSeed: { keywords: buildKeywordSeeds(keyword) },
@@ -248,11 +272,25 @@ export default async function handler(req, res) {
 
   const body = typeof req.body === "string" ? JSON.parse(req.body) : (req.body || {});
   const keyword = cleanKeyword(body.keyword);
-  const token = String(body.accessToken || "").trim();
+  const serverConfig = serverAdsConfig();
+  let token = String(body.accessToken || "").trim();
   if (!keyword) return res.status(400).json({ success: false, error: "keyword_required" });
-  if (!token) return res.status(401).json({ success: false, error: "google_ads_oauth_required", message: "Autorize o acesso ao Google Ads pela sua conta Google conectada." });
+  if (!serverConfig && !token) return res.status(401).json({ success: false, error: "google_ads_oauth_required", message: "Autorize o acesso ao Google Ads pela sua conta Google conectada." });
 
   try {
+    let customerIds;
+    __loginCustomerId = null;
+    if (serverConfig) {
+      // Modo servidor: usa a conta Google Ads do TubeX para todos os usuários.
+      const cacheKey = normalizeKeywordKey(keyword);
+      const cached = __serverResultCache.get(cacheKey);
+      if (cached && Date.now() - cached.timestamp < SERVER_CACHE_MS) {
+        return res.status(200).json(cached.data);
+      }
+      token = await serverAccessToken(serverConfig);
+      __loginCustomerId = serverConfig.loginCustomerId;
+      customerIds = [serverConfig.customerId];
+    } else {
     // Validate that this token includes the required Google Ads scope.
     const tokenInfoResponse = await fetch(`https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(token)}`);
     const tokenInfo = await tokenInfoResponse.json().catch(() => ({}));
@@ -265,13 +303,14 @@ export default async function handler(req, res) {
       });
     }
 
-    const customerIds = await accessibleCustomerIds(token);
+    customerIds = await accessibleCustomerIds(token);
     if (!customerIds.length) {
       return res.status(422).json({
         success: false,
         error: "google_ads_account_not_found",
         message: "Esta conta Google não possui uma conta Google Ads acessível. Crie ou acesse uma conta em ads.google.com."
       });
+    }
     }
 
     const requestedKey = normalizeKeywordKey(keyword);
@@ -290,17 +329,10 @@ export default async function handler(req, res) {
         // A métrica principal continua sendo EXCLUSIVAMENTE a correspondência
         // exata da frase digitada; as demais servem apenas para preencher ideias.
         const historicalSeeds = buildKeywordSeeds(keyword).slice(0, 10);
-        // KeywordPlanIdeaService is limited to 1 request/second per customer ID.
-        // Serialize both calls and retry one transient RESOURCE_EXHAUSTED response.
-        const historyResponse = await throttledAdsRequest(
-          customerId,
-          () => historicalMetrics(customerId, token, historicalSeeds)
-        );
-        const ideasResponse = await throttledAdsRequest(
-          customerId,
-          () => keywordIdeas(customerId, token, keyword)
-        );
-        const historyResults = Array.isArray(historyResponse.results) ? historyResponse.results : [];
+        const [historyResponse, ideasResponse] = await Promise.all([
+          historicalMetrics(customerId, token, historicalSeeds),
+          keywordIdeas(customerId, token, keyword)
+        ]);        const historyResults = Array.isArray(historyResponse.results) ? historyResponse.results : [];
         const ideaResults = Array.isArray(ideasResponse.results) ? ideasResponse.results : [];
 
         const primaryHistoricalRaw = historyResults.find(item =>
@@ -386,7 +418,7 @@ export default async function handler(req, res) {
     }
 
     if (best && best.resultCount > 0) {
-      return res.status(200).json({
+      const responseBody = {
         success: true,
         provider: "google_ads_keyword_planner",
         customerId: best.customerId,
@@ -398,8 +430,14 @@ export default async function handler(req, res) {
         language: "pt",
         monthlySearchesSource: "Google Ads API average monthly searches",
         periodEstimateNote: "7/30/60/90 dias são projeções proporcionais calculadas a partir da média mensal do Google Ads; não são contagens diárias observadas.",
-        checkedAt: new Date().toISOString()
-      });
+        checkedAt: new Date().toISOString(),
+        accountMode: serverConfig ? "tubex_server" : "user_oauth"
+      };
+      if (serverConfig) {
+        __serverResultCache.set(normalizeKeywordKey(keyword), { timestamp: Date.now(), data: responseBody });
+        if (__serverResultCache.size > 500) __serverResultCache.delete(__serverResultCache.keys().next().value);
+      }
+      return res.status(200).json(responseBody);
     }
 
     if (lastError) throw lastError;

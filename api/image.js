@@ -2,6 +2,12 @@
 // 🎨 TubeX — Image Generator ULTRA (OpenAI + Stability)
 // ======================================================
 
+function tubexThumbImageModel() {
+  const configured = String(process.env.TUBEX_THUMB_MODEL || '').trim();
+  if (!configured || configured.toLowerCase() === 'gpt-image-1') return 'gpt-image-2';
+  return configured;
+}
+
 export default async function handler(req, res) {
 
  // ======================================================
@@ -339,7 +345,7 @@ ${safePrompt}
             "Authorization": `Bearer ${process.env.OPENAI_API_KEY}`
           },
           body: JSON.stringify({
-            model: process.env.TUBEX_THUMB_MODEL || "gpt-image-1",
+            model: tubexThumbImageModel(),
             prompt: enhancedPrompt.trim(),
             size: "1536x1024",
             quality: process.env.TUBEX_THUMB_QUALITY || "medium",
@@ -556,12 +562,12 @@ async function tubexReadError(r) {
 async function tubexOpenAIEdit(img, prompt) {
   if (!process.env.OPENAI_API_KEY) throw new Error("sem_chave");
   const form = new FormData();
-  form.append("model", process.env.TUBEX_THUMB_MODEL || "gpt-image-1");
+  form.append("model", tubexThumbImageModel());
   form.append("prompt", String(prompt).slice(0, 3800));
   form.append("image", new Blob([img.buf], { type: img.type }), `thumb.${img.ext}`);
   form.append("size", "1536x1024");
   form.append("quality", process.env.TUBEX_THUMB_QUALITY || "medium");
-  form.append("input_fidelity", "high");
+  // gpt-image-2 processa imagens de entrada em alta fidelidade por padrão.
   form.append("output_format", "jpeg");
   form.append("output_compression", "85");
   form.append("n", "1");

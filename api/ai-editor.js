@@ -81,7 +81,6 @@ export default async function handler(req, res) {
     global.__tubexRate[email].push(now);
 
     // ======================================================
-    // 🔒 OPENAI KEY
     // ======================================================
     if (!process.env.OPENAI_API_KEY) {
       return res.status(500).json({
@@ -172,8 +171,6 @@ Retorne somente a descrição pronta para colar, sem rótulo, aspas ou explicaç
 
 `;
 
-}
-
     } else {
 
       return res.status(400).json({
@@ -204,30 +201,32 @@ Retorne somente a descrição pronta para colar, sem rótulo, aspas ou explicaç
     // ======================================================
     // 🤖 OPENAI REQUEST
     // ======================================================
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${process.env.OPENAI_API_KEY}`
-      },
-      body: JSON.stringify({
-        model: "gpt-4o-mini",
-        messages: [
-          {
-            role: "system",
-            content: "Especialista em YouTube e SEO."
-          },
-          {
-            role: "user",
-            content: finalPrompt
-          }
-        ],
-        temperature: 0.6,
-        max_tokens: 500
-      })
-    });
-
-    // ======================================================
+    const groqKey = String(process.env.GROQ_API_KEY || "").trim();
+    const openAiKey = String(process.env.OPENAI_API_KEY || "").trim();
+    const messages = [{ role: "system", content: "Especialista em YouTube e SEO." }, { role: "user", content: finalPrompt }];
+    let response = null;
+    if (groqKey) {
+      for (const model of ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]) {
+        try {
+          const attempt = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${groqKey}` },
+            body: JSON.stringify({ model, messages, temperature: 0.6, max_tokens: 500 })
+          });
+          if (attempt.ok) { response = attempt; break; }
+          if (![400,404].includes(attempt.status)) break;
+        } catch { break; }
+      }
+    }
+    if (!response && openAiKey) {
+      try {
+        response = await fetch("https://api.openai.com/v1/chat/completions", {
+          method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${openAiKey}` },
+          body: JSON.stringify({ model: "gpt-4o-mini", messages, temperature: 0.6, max_tokens: 500 })
+        });
+      } catch {}
+    }
+    if (!response) return res.status(503).json({ success: false, error: "ai_temporarily_unavailable" });
     // ❌ OPENAI ERROR
     // ======================================================
     if (!response.ok) {

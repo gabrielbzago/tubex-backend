@@ -3789,153 +3789,77 @@ tipo === "translate_metadata";
 
 
 // ==========================================
-// OPENAI
-// ==========================================
+// Groq-first provider with OpenAI fallback. No shared helper import is required.
+const consultantMessage = `Você é um consultor sênior especialista em crescimento de canais no YouTube.
 
+Nunca responda superficialmente. Explique o problema, o motivo, ações concretas, um exemplo prático e o impacto esperado. Escreva como consultoria premium.`;
+const requestMessages = [
+  { role: "system", content: systemPrompt },
+  ...((tipo === "growth_coach" || tipo === "translate_metadata") ? [] : [{ role: "system", content: consultantMessage }]),
+  { role: "user", content: finalPrompt }
+];
+const groqKey = String(process.env.GROQ_API_KEY || "").trim();
 const openAiKey = String(process.env.OPENAI_API_KEY || "").trim();
-if (!openAiKey) {
-  return res.status(503).json({
-    success: false,
-    error: "openai_key_missing",
-    text: ""
-  });
-}
+const configuredTpm = Number(process.env.GROQ_TPM_LIMIT) || 6800;
+const groqModels = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"];
+let data = null;
+let providerFailure = null;
 
-const response = await fetch(
-
-    "https://api.openai.com/v1/chat/completions",
-
-    {
-
+if (groqKey) {
+  for (const groqModel of groqModels) {
+    try {
+      const groqResponse = await fetch("https://api.groq.com/openai/v1/chat/completions", {
         method: "POST",
-
-        headers: {
-
-            "Content-Type": "application/json",
-
-            "Authorization": `Bearer ${openAiKey}`
-
-        },
-
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${groqKey}` },
         body: JSON.stringify({
-
-            model,
-
-            ...(useJson ? {
-
-                response_format: {
-
-                    type: "json_object"
-
-                }
-
-            } : {}),
-
-            messages: [
-
-                {
-
-                    role: "system",
-
-                    content: systemPrompt
-
-                },
-
-                ...((tipo === "growth_coach" || tipo === "translate_metadata") ? [] : [
-{
-
-                    role: "system",
-
-                    content: `
-
-Você é um consultor sênior especialista em crescimento de canais no YouTube.
-
-Nunca responda superficialmente.
-
-Sempre explique:
-
-• por que encontrou o problema;
-
-• como o algoritmo interpreta esse cenário;
-
-• exatamente o que deve ser alterado;
-
-• um exemplo prático;
-
-• qual impacto pode ser esperado.
-
-Sempre escreva como uma consultoria premium.
-
-`
-
-                }
-                ]),
-
-                {
-
-                    role: "user",
-
-                    content: finalPrompt
-
-                }
-
-            ],
-
-            temperature,
-
-            max_tokens: maxTokens
-
+          model: groqModel,
+          ...(useJson ? { response_format: { type: "json_object" } } : {}),
+          messages: requestMessages,
+          temperature,
+          max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1200, 1200))
         })
-
+      });
+      if (groqResponse.ok) {
+        data = await groqResponse.json();
+        console.info("TubeX AI provider: Groq", groqModel);
+        break;
+      }
+      const detail = (await groqResponse.text()).slice(0, 300);
+      providerFailure = { provider: "groq", status: groqResponse.status, detail };
+      console.warn("Groq request failed; trying fallback", groqResponse.status, groqModel);
+      // Try next Groq model only for model availability errors; otherwise go to OpenAI.
+      if (![404, 400].includes(groqResponse.status)) break;
+    } catch (error) {
+      providerFailure = { provider: "groq", detail: String(error?.message || error).slice(0, 200) };
+      console.warn("Groq network failure; trying fallback");
+      break;
     }
-
-);
-
-
-if (!response.ok) {
-    const errText = await response.text();
-    let providerError = {};
-    try { providerError = JSON.parse(errText); } catch {}
-    const providerCode = String(providerError?.error?.code || providerError?.error?.type || "").toLowerCase();
-    const providerMessage = String(providerError?.error?.message || errText || "").slice(0, 300);
-
-    let errorCode = "openai_request_failed";
-    if (response.status === 401) errorCode = "openai_invalid_api_key";
-    else if (response.status === 403) errorCode = "openai_access_denied";
-    else if (response.status === 429) {
-      errorCode = /insufficient_quota|billing|quota/.test(providerCode + " " + providerMessage)
-        ? "openai_quota_exceeded"
-        : "openai_rate_limited";
-    } else if (response.status === 404 || /model_not_found|unsupported_model/.test(providerCode)) {
-      errorCode = "openai_model_unavailable";
-    } else if (response.status >= 500) errorCode = "openai_temporarily_unavailable";
-
-    console.error("OPENAI REQUEST FAILED:", {
-      status: response.status,
-      code: providerCode || errorCode,
-      message: providerMessage
-    });
-
-    return res.status(response.status === 429 ? 503 : 502).json({
-      success: false,
-      error: errorCode,
-      providerStatus: response.status,
-      text: ""
-    });
+  }
 }
-    const data = await response.json();
 
-console.log("================================");
-console.log("OPENAI JSON COMPLETO");
-console.dir(data,{depth:null});
-console.log("================================");
+if (!data && openAiKey) {
+  try {
+    const openAiResponse = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${openAiKey}` },
+      body: JSON.stringify({ model, ...(useJson ? { response_format: { type: "json_object" } } : {}), messages: requestMessages, temperature, max_tokens: maxTokens })
+    });
+    if (openAiResponse.ok) {
+      data = await openAiResponse.json();
+      console.info("TubeX AI provider: OpenAI fallback");
+    } else {
+      providerFailure = { provider: "openai", status: openAiResponse.status, detail: (await openAiResponse.text()).slice(0, 300) };
+    }
+  } catch (error) {
+    providerFailure = { provider: "openai", detail: String(error?.message || error).slice(0, 200) };
+  }
+}
 
-console.log("================================");
-console.log("OPENAI RESPONSE");
-console.dir(data, { depth: null });
-console.log("================================");
-
-   const text = data?.choices?.[0]?.message?.content?.trim();
+if (!data) {
+  console.error("TubeX AI providers unavailable", providerFailure?.provider, providerFailure?.status);
+  return res.status(503).json({ success: false, error: "ai_temporarily_unavailable", text: "" });
+}
+const text = data?.choices?.[0]?.message?.content?.trim();
 
 
 console.log("================================");

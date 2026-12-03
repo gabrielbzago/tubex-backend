@@ -347,9 +347,14 @@ console.log(
 if(!data){
 
   // ==============================================
-  // 📄 FALLBACK SHEETS
+  // 📄 FALLBACK SHEETS (só teste/homologação)
+  // [fix planilha 2026-12-03] O Supabase é a fonte oficial. A planilha é
+  // só para testes manuais do Gabriel e fica DESLIGADA em produção.
+  // Liga com a variável da Vercel TUBEX_SHEETS_FALLBACK=1. Antes, todo
+  // e-mail fora do Supabase consultava a planilha, e o Apps Script dela
+  // gravava linhas sozinho (ex.: baurutec = start).
   // ==============================================
-  try{
+  if (String(process.env.TUBEX_SHEETS_FALLBACK || "").trim() === "1" && process.env.SHEETS_URL) try{
 
     const sheetRes = await fetch(
 

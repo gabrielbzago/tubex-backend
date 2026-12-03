@@ -48,6 +48,19 @@ for (const plan of ENV_PLANS) {
   }
 }
 
+// [fix plano-pro 2026-12-03] Os Price IDs do checkout (STRIPE_LINK_*, usados
+// pelo planoSB.js) também entram no mapa. Antes eles só eram reconhecidos
+// pelo metadata da assinatura, que fica velho quando o cliente troca de plano.
+for (const plan of ["start", "pro", "expert"]) {
+  for (const [suffix, billing_cycle] of [["MONTHLY", "monthly"], ["ANNUAL", "annual"]]) {
+    const id = String(process.env[`STRIPE_LINK_${plan.toUpperCase()}_${suffix}`] || "").trim();
+    if (/^price_[A-Za-z0-9]+$/.test(id) && !PRICE_MAP[id]) PRICE_MAP[id] = { plan, billing_cycle };
+  }
+}
+
+// Ordem dos planos para escolher a melhor assinatura ativa do cliente.
+const PLAN_RANK = { free: 0, start: 1, pro: 2, expert: 3, legend: 4 };
+
 // Última rede de segurança: valor do preço em BRL (centavos) quando o Price ID
 // ainda não foi cadastrado na Vercel e o produto não tem metadata tubex_plan.
 const AMOUNT_MAP = {
@@ -98,52 +111,56 @@ function getProductFromSubscription(subscription) {
 }
 
 function getPriceConfig(subscription) {
-  // Metadados gravados pelo planoSB.js na Checkout Session e na assinatura
-  // têm prioridade: permitem manter STRIPE_LINK_* com Price IDs sem depender
-  // de um mapa manual de IDs no webhook.
-  const subscriptionMetaPlan = String(
-    subscription?.metadata?.tubex_plan || ""
-  ).toLowerCase().trim();
-  const subscriptionMetaCycle = String(
-    subscription?.metadata?.tubex_billing_cycle || ""
-  ).toLowerCase().trim();
-
-  if (KNOWN_PLANS.has(subscriptionMetaPlan)) {
-    const billing_cycle = ["annual", "anual", "year", "yearly"].includes(subscriptionMetaCycle)
-      ? "annual"
-      : ["monthly", "mensal", "month"].includes(subscriptionMetaCycle)
-        ? "monthly"
-        : (subscription?.items?.data?.[0]?.price?.recurring?.interval === "year"
-          ? "annual" : "monthly");
-    return { plan: subscriptionMetaPlan, billing_cycle };
-  }
+  // [fix plano-pro 2026-12-03] O PREÇO ATUAL da assinatura manda.
+  // Antes o metadata tubex_plan da assinatura vinha primeiro. Ele é gravado
+  // uma vez no checkout e não muda quando o cliente troca de plano (ex.:
+  // Start -> Pro pelo portal da Stripe), então quem subia para Pro continuava
+  // gravado como "start" no Supabase. Agora o metadata da assinatura só é
+  // usado quando o preço não diz nada.
+  const price = subscription?.items?.data?.[0]?.price || {};
+  const interval = price?.recurring?.interval;
+  const intervalCycle = interval === "year" ? "annual" : "monthly";
 
   const priceId = getPriceIdFromSubscription(subscription);
   if (priceId && PRICE_MAP[priceId]) return PRICE_MAP[priceId];
 
-  // Compatibilidade com assinaturas antigas ainda vinculadas por Product ID.
   const productId = getProductFromSubscription(subscription);
-  const price = subscription?.items?.data?.[0]?.price || {};
   const product = typeof price.product === "object" ? price.product : null;
   const metaPlan = String(
     price?.metadata?.tubex_plan || product?.metadata?.tubex_plan || ""
   ).toLowerCase().trim();
   const currency = String(price?.currency || "").toLowerCase();
   const amountPlan = currency === "brl" ? AMOUNT_MAP[Number(price?.unit_amount)] || null : null;
-  const fallbackPlan =
-    (productId ? PRODUCT_MAP[productId] || null : null) ||
+
+  const pricePlan =
     (KNOWN_PLANS.has(metaPlan) ? metaPlan : null) ||
+    (productId ? PRODUCT_MAP[productId] || null : null) ||
     amountPlan;
-  if (!fallbackPlan) return null;
-  if (amountPlan && fallbackPlan === amountPlan) {
-    console.warn(`[TubeX] Preço ${priceId || "?"} reconhecido pelo valor (${price?.unit_amount}). Cadastre-o em STRIPE_PRICE_${amountPlan.toUpperCase()}_*.`);
+  if (pricePlan) {
+    if (amountPlan && pricePlan === amountPlan && pricePlan !== metaPlan) {
+      console.warn(`[TubeX] Preço ${priceId || "?"} reconhecido pelo valor (${price?.unit_amount}). Cadastre-o em STRIPE_PRICE_${amountPlan.toUpperCase()}_*.`);
+    }
+    return { plan: pricePlan, billing_cycle: intervalCycle };
   }
 
-  const interval = price?.recurring?.interval;
-  return {
-    plan: fallbackPlan,
-    billing_cycle: interval === "year" ? "annual" : "monthly"
-  };
+  // Último recurso: metadata gravado pelo planoSB.js no checkout.
+  const subscriptionMetaPlan = String(
+    subscription?.metadata?.tubex_plan || ""
+  ).toLowerCase().trim();
+  const subscriptionMetaCycle = String(
+    subscription?.metadata?.tubex_billing_cycle || ""
+  ).toLowerCase().trim();
+  if (KNOWN_PLANS.has(subscriptionMetaPlan)) {
+    const billing_cycle = ["annual", "anual", "year", "yearly"].includes(subscriptionMetaCycle)
+      ? "annual"
+      : ["monthly", "mensal", "month"].includes(subscriptionMetaCycle)
+        ? "monthly"
+        : intervalCycle;
+    console.warn(`[TubeX] Preço ${priceId || "?"} sem mapa; usando metadata da assinatura (${subscriptionMetaPlan}).`);
+    return { plan: subscriptionMetaPlan, billing_cycle };
+  }
+
+  return null;
 }
 
 function getPlanFromSubscription(subscription) {
@@ -185,6 +202,13 @@ function subscriptionIsUsable(subscription) {
 function compareSubscriptions(a, b) {
   const statusRank = getStatusRank(b.status) - getStatusRank(a.status);
   if (statusRank) return statusRank;
+
+  // [fix plano-pro 2026-12-03] Com duas assinaturas ativas (ex.: Start antiga
+  // + Pro nova), vale o plano maior. Antes valia a mais recente, e a renovação
+  // mensal da Start a tornava "mais recente" e rebaixava o cliente.
+  const planRank =
+    (PLAN_RANK[getPriceConfig(b)?.plan] ?? 0) - (PLAN_RANK[getPriceConfig(a)?.plan] ?? 0);
+  if (planRank) return planRank;
 
   const timestamp = getSubscriptionTimestamp(b) - getSubscriptionTimestamp(a);
   if (timestamp) return timestamp;

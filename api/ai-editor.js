@@ -205,6 +205,17 @@ Retorne somente a descrição pronta para colar, sem rótulo, aspas ou explicaç
     const openAiKey = String(process.env.OPENAI_API_KEY || "").trim();
     const messages = [{ role: "system", content: "Especialista em YouTube e SEO." }, { role: "user", content: finalPrompt }];
     let response = null;
+    let cascadeData = null;
+    if (await tubexAiCascadeEnabled()) {
+      // Cascata (2026-12-03): títulos/descrição não levam dados de canal → podem usar OpenRouter grátis.
+      const cascadeResult = await tubexAiCascade({
+        messages, temperature: 0.6, maxTokens: 500, useJson: false, sensitive: false,
+        reasoningEffort: "low", extraTokens: 1000, openAiModel: "gpt-4o-mini", openAiMaxTokens: 500,
+        tag: "editor_" + tipo
+      });
+      if (!cascadeResult) return res.status(503).json({ success: false, error: "ai_temporarily_unavailable" });
+      cascadeData = cascadeResult.data;
+    } else {
     if (groqKey) {
       for (const model of ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]) {
         try {
@@ -234,9 +245,10 @@ Retorne somente a descrição pronta para colar, sem rótulo, aspas ou explicaç
       } catch {}
     }
     if (!response) return res.status(503).json({ success: false, error: "ai_temporarily_unavailable" });
+    } // fim do caminho antigo (cascata desligada)
     // ❌ OPENAI ERROR
     // ======================================================
-    if (!response.ok) {
+    if (!cascadeData && !response.ok) {
 
       const errorText = await response.text();
 
@@ -254,7 +266,7 @@ Retorne somente a descrição pronta para colar, sem rótulo, aspas ou explicaç
     let data;
 
     try {
-      data = await response.json();
+      data = cascadeData || await response.json();
     } catch {
       return res.status(500).json({
         success: false,
@@ -306,4 +318,302 @@ Retorne somente a descrição pronta para colar, sem rótulo, aspas ou explicaç
     });
 
   }
+}
+
+
+// ======================================================================
+// TubeX — cascata de provedores de IA (2026-12-03)
+// Ordem: Groq → Cerebras → OpenRouter (:free) → OpenAI (pago, por último).
+// Desligada por padrão: sem a flag o comportamento é o de antes (Groq → OpenAI).
+//
+// Liga/desliga:
+//   AI_CASCADE_ENABLED=1                  (variável na Vercel; vale no próximo deploy)
+//   Edge Config, chave "ai_cascade_enabled" true/false (opcional; vale em até 60 s,
+//   sem redeploy) — precisa da variável EDGE_CONFIG que a Vercel cria ao conectar
+//   o Edge Config ao projeto. Quando existe, o Edge Config manda.
+// Chaves (provedor sem chave é pulado): GROQ_API_KEY, CEREBRAS_API_KEY,
+//   OPENROUTER_API_KEY, OPENAI_API_KEY.
+// Modelos opcionais: CEREBRAS_MODEL (padrão gpt-oss-120b),
+//   OPENROUTER_MODELS (lista separada por vírgula, padrão openrouter/free).
+// Dados de canal/métricas (sensitive) só vão para Groq, Cerebras e OpenAI,
+// que não treinam com dados da API; nunca para OpenRouter :free.
+// Nenhum log com conteúdo de prompt ou resposta: só provedor, modelo, status e tempo.
+// Gemini Flash grátis ficou de fora: 20 pedidos/dia no Flash e o Google usa os
+// dados do plano grátis (com revisão humana) para melhorar produtos.
+// ======================================================================
+
+const TUBEX_AI_FLAG_TTL_MS = 60 * 1000;
+
+async function tubexAiCascadeEnabled() {
+  const envOn = /^(1|true|on|yes)$/i.test(String(process.env.AI_CASCADE_ENABLED || "").trim());
+  const edge = String(process.env.EDGE_CONFIG || "").trim();
+  if (!edge) return envOn;
+  const memo = globalThis.__tubexAiFlag;
+  if (memo && Date.now() - memo.at < TUBEX_AI_FLAG_TTL_MS) return memo.value;
+  let value = envOn;
+  try {
+    const url = new URL(edge);
+    const token = url.searchParams.get("token") || "";
+    const id = url.pathname.replace(/\/+$/, "");
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1500);
+    const r = await fetch(`${url.origin}${id}/item/ai_cascade_enabled`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: ctrl.signal
+    }).finally(() => clearTimeout(timer));
+    if (r.ok) {
+      const raw = await r.json().catch(() => null);
+      if (raw === true || raw === false) value = raw;
+      else if (raw != null) value = /^(1|true|on|yes)$/i.test(String(raw));
+    }
+  } catch {
+    // Edge Config fora do ar: fica com a variável de ambiente.
+  }
+  globalThis.__tubexAiFlag = { at: Date.now(), value };
+  return value;
+}
+
+// ---------- sanitizador ----------
+// Troca dados pessoais e identificadores por marcadores antes de mandar ao provedor
+// e devolve os originais na resposta (ex.: e-mail de contato numa descrição traduzida).
+// Tokens e chaves são apagados de vez, nunca devolvidos.
+const TUBEX_SECRET_PATTERNS = [
+  /\bBearer\s+[A-Za-z0-9._~+\/=-]{12,}/gi,
+  /\bya29\.[A-Za-z0-9._-]{10,}/g,                 // access token Google
+  /\b1\/\/[A-Za-z0-9._-]{20,}/g,                  // refresh token Google
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, // JWT (Supabase etc.)
+  /\bsk-(?:or-|proj-|ant-)?[A-Za-z0-9_-]{16,}/g,  // OpenAI / OpenRouter / Anthropic
+  /\bgsk_[A-Za-z0-9]{16,}/g,                      // Groq
+  /\bcsk-[A-Za-z0-9]{16,}/g,                      // Cerebras
+  /\bAIza[A-Za-z0-9_-]{30,}/g,                    // Google API key
+  /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{12,}/g, // Stripe
+  /\bwhsec_[A-Za-z0-9]{12,}/g
+];
+const TUBEX_SECRET_KEYS = /("(?:access_?token|refresh_?token|id_?token|provider_?token|provider_?refresh_?token|api_?key|apikey|secret|client_?secret|password|senha|authorization|cookie|session)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi;
+const TUBEX_ID_KEYS = /("(?:id|uid|user_?id|userid|channel_?id|channelid|video_?id|videoid|playlist_?id|playlistid|upload_?playlist|customer_?id|subscription_?id|account_?id|custom_?url|customurl|handle|email|e-mail|phone|telefone|cpf|cnpj)"\s*:\s*)"((?:[^"\\]|\\.)*)"/gi;
+const TUBEX_PII_PATTERNS = [
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,                                     // e-mail
+  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,                  // UUID (conta Supabase)
+  /\bUC[A-Za-z0-9_-]{22}\b/g,                                                            // ID de canal
+  /\b(?:UU|PL)[A-Za-z0-9_-]{16,32}\b/g,                                                  // playlists
+  /(?:https?:\/\/)?(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/|live\/|channel\/)|youtu\.be\/|i\.ytimg\.com\/vi\/)[A-Za-z0-9_-]{6,}[^\s"'<>)]*/gi,
+  /https?:\/\/yt3\.(?:ggpht|googleusercontent)\.com\/[^\s"'<>)]+/gi,
+  /\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g,                                                      // CPF
+  /\b\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}\b/g,                                               // CNPJ
+  /(?:\+55\s?)?(?:\(\d{2}\)\s?|\b\d{2}\s)9\d{4}[-\s]\d{4}\b/g                              // celular BR
+];
+
+function tubexSanitizeText(input, vault) {
+  let text = String(input ?? "");
+  for (const re of TUBEX_SECRET_PATTERNS) text = text.replace(re, "[removido]");
+  text = text.replace(TUBEX_SECRET_KEYS, '$1"[removido]"');
+  const mark = (original) => {
+    const value = String(original);
+    if (!value.trim()) return value;
+    for (const [token, saved] of vault) if (saved === value) return token;
+    const token = `[[TX${vault.size + 1}]]`;
+    vault.set(token, value);
+    return token;
+  };
+  text = text.replace(TUBEX_ID_KEYS, (all, prefix, value) => {
+    // "id" genérico só vira marcador se parecer identificador (ex.: "id":"ctr" fica).
+    if (/^"id"/i.test(prefix) && !/^[A-Za-z0-9_-]{8,}$/.test(value)) return all;
+    return `${prefix}"${mark(value)}"`;
+  });
+  for (const re of TUBEX_PII_PATTERNS) text = text.replace(re, (m) => mark(m));
+  return text;
+}
+
+function tubexRestoreText(input, vault) {
+  let text = String(input ?? "");
+  if (!vault.size) return text;
+  return text.replace(/\[\[TX(\d+)\]\]/g, (m) => (vault.has(m) ? vault.get(m) : m));
+}
+
+// ---------- marcador "esgotado até X" (memória da instância) ----------
+function tubexAiExhaustedStore() {
+  globalThis.__tubexAiExhausted = globalThis.__tubexAiExhausted || new Map();
+  return globalThis.__tubexAiExhausted;
+}
+function tubexAiIsExhausted(key) {
+  const until = tubexAiExhaustedStore().get(key) || 0;
+  if (until > Date.now()) return true;
+  if (until) tubexAiExhaustedStore().delete(key);
+  return false;
+}
+function tubexAiMarkExhausted(key, ms) {
+  const store = tubexAiExhaustedStore();
+  const until = Date.now() + Math.max(15000, Math.min(ms, 24 * 3600 * 1000));
+  store.set(key, Math.max(store.get(key) || 0, until));
+}
+function tubexAiNextUtcMidnight() {
+  const d = new Date();
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) - Date.now() + 60000;
+}
+function tubexAiCooldownFrom(response, provider, bodyText) {
+  const retryAfter = Number(response.headers.get("retry-after"));
+  if (Number.isFinite(retryAfter) && retryAfter > 0) return retryAfter * 1000;
+  const reset = Number(response.headers.get("x-ratelimit-reset"));
+  if (Number.isFinite(reset) && reset > Date.now()) return reset - Date.now(); // OpenRouter: epoch ms
+  if (provider === "openrouter" && /per[- ]day|daily|free-models-per-day/i.test(bodyText)) return tubexAiNextUtcMidnight();
+  if (/per[- ]day|tokens per day|TPD|RPD/i.test(bodyText)) return 30 * 60 * 1000;
+  return 60 * 1000;
+}
+
+// Valida JSON como o resto do backend faz (tira ```json e corta entre { }).
+function tubexAiCleanJson(text) {
+  let clean = String(text || "").trim()
+    .replace(/^```json/i, "").replace(/^```/i, "").replace(/```$/i, "")
+    .replace(/\r/g, "").trim();
+  const start = clean.indexOf("{");
+  const end = clean.lastIndexOf("}");
+  if (start !== -1 && end !== -1) clean = clean.slice(start, end + 1);
+  try { JSON.parse(clean); return clean; } catch { return null; }
+}
+
+async function tubexAiFetch(url, init, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = timeoutMs ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Chama os provedores em ordem e devolve { data, provider, model } no formato
+ * chat.completions da OpenAI, ou null se todos falharem.
+ * opts: messages, temperature, maxTokens, useJson, sensitive, reasoningEffort,
+ *       extraTokens (folga de raciocínio), openAiModel, openAiMaxTokens, tag.
+ */
+async function tubexAiCascade(opts) {
+  const startedAt = Date.now();
+  const vault = new Map();
+  const messages = (opts.messages || []).map((m) => ({ role: m.role, content: tubexSanitizeText(m.content, vault) }));
+  const useJson = Boolean(opts.useJson);
+  const sensitive = opts.sensitive !== false; // na dúvida, trata como dado de canal
+  const baseTokens = Number(opts.maxTokens) || 1200;
+  const extra = Number(opts.extraTokens) || 1500;
+  const tag = String(opts.tag || "").slice(0, 40);
+  const DEADLINE_MS = 45000; // depois disso vai direto para a OpenAI
+  const env = (k) => String(process.env[k] || "").trim();
+
+  const attempts = [];
+  if (env("GROQ_API_KEY")) {
+    for (const model of ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]) {
+      attempts.push({
+        provider: "groq", model, timeout: 30000,
+        url: "https://api.groq.com/openai/v1/chat/completions", key: env("GROQ_API_KEY"),
+        body: { model, messages, temperature: opts.temperature, max_completion_tokens: baseTokens + extra,
+          reasoning_effort: opts.reasoningEffort || "medium", include_reasoning: false,
+          ...(useJson ? { response_format: { type: "json_object" } } : {}) },
+        lean: { model, messages, temperature: opts.temperature, max_completion_tokens: baseTokens + extra }
+      });
+    }
+  }
+  if (env("CEREBRAS_API_KEY")) {
+    const model = env("CEREBRAS_MODEL") || "gpt-oss-120b";
+    attempts.push({
+      provider: "cerebras", model, timeout: 30000,
+      url: "https://api.cerebras.ai/v1/chat/completions", key: env("CEREBRAS_API_KEY"),
+      body: { model, messages, temperature: opts.temperature, max_completion_tokens: baseTokens + extra,
+        reasoning_effort: opts.reasoningEffort || "medium",
+        ...(useJson ? { response_format: { type: "json_object" } } : {}) },
+      lean: { model, messages, temperature: opts.temperature, max_completion_tokens: baseTokens + extra }
+    });
+  }
+  if (!sensitive && env("OPENROUTER_API_KEY")) {
+    const models = (env("OPENROUTER_MODELS") || "openrouter/free").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 3);
+    for (const model of models) {
+      attempts.push({
+        provider: "openrouter", model, timeout: 30000,
+        url: "https://openrouter.ai/api/v1/chat/completions", key: env("OPENROUTER_API_KEY"),
+        headers: { "HTTP-Referer": "https://www.tubexai.com.br", "X-Title": "TubeX" },
+        body: { model, messages, temperature: opts.temperature, max_tokens: baseTokens + extra,
+          ...(useJson ? { response_format: { type: "json_object" } } : {}) },
+        lean: { model, messages, temperature: opts.temperature, max_tokens: baseTokens + extra }
+      });
+    }
+  }
+  if (env("OPENAI_API_KEY")) {
+    const model = opts.openAiModel || "gpt-4o-mini";
+    attempts.push({
+      provider: "openai", model, timeout: 0, last: true,
+      url: "https://api.openai.com/v1/chat/completions", key: env("OPENAI_API_KEY"),
+      body: { model, ...(useJson ? { response_format: { type: "json_object" } } : {}), messages,
+        temperature: opts.temperature, max_tokens: Number(opts.openAiMaxTokens) || baseTokens }
+    });
+  }
+
+  let lastFailure = null;
+  for (const attempt of attempts) {
+    const exKey = `${attempt.provider}:${attempt.model}`;
+    if (!attempt.last && tubexAiIsExhausted(exKey)) {
+      console.info("TubeX AI skip (esgotado)", exKey, tag);
+      continue;
+    }
+    if (!attempt.last && Date.now() - startedAt > DEADLINE_MS) continue;
+
+    let body = attempt.body;
+    for (let tryNo = 0; tryNo < 2; tryNo++) {
+      const t0 = Date.now();
+      let response;
+      try {
+        response = await tubexAiFetch(attempt.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${attempt.key}`, ...(attempt.headers || {}) },
+          body: JSON.stringify(body)
+        }, attempt.timeout);
+      } catch (error) {
+        const timedOut = error?.name === "AbortError";
+        lastFailure = { provider: attempt.provider, status: timedOut ? "timeout" : "network" };
+        console.warn("TubeX AI fail", exKey, lastFailure.status, `${Date.now() - t0}ms`, tag);
+        if (timedOut && !attempt.last) tubexAiMarkExhausted(exKey, 2 * 60 * 1000);
+        break;
+      }
+
+      if (!response.ok) {
+        const errText = (await response.text().catch(() => "")).slice(0, 500);
+        lastFailure = { provider: attempt.provider, status: response.status };
+        console.warn("TubeX AI fail", exKey, response.status, `${Date.now() - t0}ms`, tag);
+        if (attempt.last) { /* OpenAI é o último recurso: nunca marca como esgotada */ }
+        else if (response.status === 429) tubexAiMarkExhausted(exKey, tubexAiCooldownFrom(response, attempt.provider, errText));
+        else if (response.status === 401 || response.status === 403) tubexAiMarkExhausted(exKey, 30 * 60 * 1000);
+        else if (response.status === 402) tubexAiMarkExhausted(exKey, 60 * 60 * 1000); // sem crédito
+        else if (response.status === 404) tubexAiMarkExhausted(exKey, 6 * 60 * 60 * 1000); // modelo saiu do ar
+        else if (response.status >= 500) tubexAiMarkExhausted(exKey, 60 * 1000);
+        // 400 pode ser parâmetro não aceito (ex.: response_format): tenta uma vez sem os extras.
+        if (response.status === 400 && tryNo === 0 && attempt.lean) { body = attempt.lean; continue; }
+        break;
+      }
+
+      const data = await response.json().catch(() => null);
+      let content = data?.choices?.[0]?.message?.content;
+      if (Array.isArray(content)) content = content.map((p) => p?.text || "").join(" ");
+      content = String(content || "").trim();
+      if (!content) {
+        lastFailure = { provider: attempt.provider, status: "empty" };
+        console.warn("TubeX AI fail", exKey, "empty", String(data?.choices?.[0]?.finish_reason || ""), `${Date.now() - t0}ms`, tag);
+        break;
+      }
+      if (useJson) {
+        const clean = tubexAiCleanJson(content);
+        if (!clean) {
+          lastFailure = { provider: attempt.provider, status: "invalid_json" };
+          console.warn("TubeX AI fail", exKey, "invalid_json", `${Date.now() - t0}ms`, tag);
+          if (!attempt.last) break;
+        } else {
+          content = clean;
+        }
+      }
+      content = tubexRestoreText(content, vault);
+      data.choices[0].message = { ...(data.choices[0].message || {}), role: "assistant", content };
+      if (data.choices[0].message.reasoning) delete data.choices[0].message.reasoning;
+      console.info("TubeX AI provider:", attempt.provider, attempt.model, `${Date.now() - t0}ms`, `total ${Date.now() - startedAt}ms`, sensitive ? "sensitive" : "public", tag);
+      return { data, provider: attempt.provider, model: attempt.model };
+    }
+  }
+  console.error("TubeX AI providers unavailable", lastFailure?.provider, lastFailure?.status, tag);
+  return null;
 }

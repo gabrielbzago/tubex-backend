@@ -144,6 +144,54 @@ async function handleCheckout(req, res){
 const EXPERT_EQUIVALENT_PLANS = new Set(["legend", "corporate"]);
 
 // ======================================================
+// 🤝 EQUIPE DE AGÊNCIA (TubeX 4.4.61)
+// Tabela tubex_agency_members (migração 20261203_tubex_agency.sql).
+// Quem não tem plano pago próprio e está na equipe ativa de um dono com
+// plano de agência recebe o plano "expert" + team {owner_email, role}.
+// Por enquanto só o owner do TubeX pode ter equipe ("agency" fica pronto
+// para o plano futuro). Erro aqui nunca derruba a consulta: cai no free.
+// ======================================================
+const TEAM_OWNER_EMAILS = new Set(
+  ["gabrielbzago@gmail.com", process.env.TUBEX_OWNER_EMAIL || ""]
+    .map(v => String(v).trim().toLowerCase()).filter(Boolean)
+);
+const AGENCY_PLANS = new Set(["owner", "agency"]);
+
+async function teamPlanFor(email){
+  try{
+    const { data: m, error } = await supabase
+      .from("tubex_agency_members")
+      .select("owner_email, role")
+      .eq("member_email", email)
+      .eq("status", "active")
+      .order("created_at", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    if (error || !m?.owner_email) return null;
+    const owner = String(m.owner_email).toLowerCase().trim();
+    let ok = TEAM_OWNER_EMAILS.has(owner);
+    if (!ok) {
+      const { data: o } = await supabase.from("users").select("plan,status").ilike("email", owner).maybeSingle();
+      const op = String(o?.plan || "").toLowerCase().trim();
+      const os = String(o?.status || "").toLowerCase().trim();
+      ok = op === "owner" || (AGENCY_PLANS.has(op) && ["active","approved","trialing","past_due"].includes(os));
+    }
+    if (!ok) return null;
+    // Último acesso (best effort, não espera).
+    supabase.from("tubex_agency_members").update({ last_seen_at: new Date().toISOString() })
+      .eq("member_email", email).eq("owner_email", owner).then(() => {}, () => {});
+    return {
+      success: true, fallback: false, source: "agency_team", email,
+      plan: "expert", plano: "expert", tier_name: "agency_team", status: "active",
+      team: { owner_email: owner, role: m.role === "viewer" ? "viewer" : "editor" }
+    };
+  }catch(e){
+    console.warn("⚠ team lookup:", e?.message || e);
+    return null;
+  }
+}
+
+// ======================================================
 // 🚀 HANDLER
 // ======================================================
 export default async function handler(req, res){
@@ -235,27 +283,6 @@ export default async function handler(req, res){
     email = String(email)
       .toLowerCase()
       .trim();
-
-    // Cache curto por e-mail para reduzir leituras repetidas sem deixar
-    // alterações de assinatura presas por muito tempo. Erros nunca são cacheados.
-    global.tubexPlanLookupCache = global.tubexPlanLookupCache || new Map();
-    const planCache = global.tubexPlanLookupCache;
-    const cachedPlan = planCache.get(email);
-    if (cachedPlan && cachedPlan.expiresAt > Date.now()) {
-      return res.status(200).json(cachedPlan.payload);
-    }
-    if (cachedPlan) planCache.delete(email);
-
-    const sendPlanResponse = payload => {
-      if (payload && payload.success === true) {
-        if (planCache.size >= 1000) {
-          const oldestKey = planCache.keys().next().value;
-          if (oldestKey) planCache.delete(oldestKey);
-        }
-        planCache.set(email, { payload, expiresAt: Date.now() + 30_000 });
-      }
-      return res.status(200).json(payload);
-    };
 
     console.log(
       "📧 consultando plano:",
@@ -349,7 +376,7 @@ if(!data){
       sheetData.plano !== "free"
     ){
 
-      return sendPlanResponse({
+      return res.status(200).json({
 
         success:true,
 
@@ -381,9 +408,15 @@ if(!data){
   }
 
   // ==============================================
+  // 🤝 EQUIPE DE AGÊNCIA
+  // ==============================================
+  const teamNotFound = await teamPlanFor(email);
+  if (teamNotFound) return res.status(200).json(teamNotFound);
+
+  // ==============================================
   // 🚫 FREE FINAL
   // ==============================================
-  return sendPlanResponse({
+  return res.status(200).json({
 
     success:true,
 
@@ -422,7 +455,7 @@ if(!data){
 
     // O plano owner é permanente e não depende do status de cobrança.
     if (plan === "owner") {
-      return sendPlanResponse({
+      return res.status(200).json({
         success: true,
         fallback: false,
         email: data.email,
@@ -443,7 +476,10 @@ if(
   !["active","approved","trialing","past_due"].includes(status)
 ){
 
-  return sendPlanResponse({
+  const teamInactive = await teamPlanFor(email);
+  if (teamInactive) return res.status(200).json(teamInactive);
+
+  return res.status(200).json({
     success:true,
     plan:"free",
     status,
@@ -452,10 +488,15 @@ if(
 
 }
 
+    if (plan === "free") {
+      const teamFree = await teamPlanFor(email);
+      if (teamFree) return res.status(200).json(teamFree);
+    }
+
     // ==================================================
     // ✅ SUCCESS
     // ==================================================
-    return sendPlanResponse({
+    return res.status(200).json({
 
       success:true,
 

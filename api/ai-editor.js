@@ -207,10 +207,12 @@ Retorne somente a descrição pronta para colar, sem rótulo, aspas ou explicaç
     let response = null;
     let cascadeData = null;
     if (await tubexAiCascadeEnabled()) {
-      // Cascata (2026-12-03): títulos/descrição não levam dados de canal → podem usar OpenRouter grátis.
+      // Cascata (2026-12-03): títulos/descrição não levam dados de canal.
+      const qualityKind = (tipo === "titulo" || tipo === "tituloseo") ? "title" : "description";
+      const qualityMessages = [messages[0], { role: "user", content: finalPrompt + tubexQualityAddendum(qualityKind) }];
       const cascadeResult = await tubexAiCascade({
-        messages, temperature: 0.6, maxTokens: 500, useJson: false, sensitive: false,
-        reasoningEffort: "low", extraTokens: 1000, openAiModel: "gpt-4o-mini", openAiMaxTokens: 500,
+        messages: qualityMessages, temperature: 0.7, maxTokens: 700, useJson: false, sensitive: false,
+        reasoningEffort: "medium", extraTokens: 2500, openAiModel: "gpt-4o-mini", openAiMaxTokens: 500,
         tag: "editor_" + tipo
       });
       if (!cascadeResult) return res.status(503).json({ success: false, error: "ai_temporarily_unavailable" });
@@ -338,6 +340,7 @@ Retorne somente a descrição pronta para colar, sem rótulo, aspas ou explicaç
 // Dados de canal/métricas (sensitive) só vão para Groq, Cerebras e OpenAI,
 // que não treinam com dados da API; nunca para OpenRouter :free.
 // Nenhum log com conteúdo de prompt ou resposta: só provedor, modelo, status e tempo.
+// OpenRouter só é usado se OPENROUTER_MODELS for definido (ex.: um modelo grande :free).
 // Gemini Flash grátis ficou de fora: 20 pedidos/dia no Flash e o Google usa os
 // dados do plano grátis (com revisão humana) para melhorar produtos.
 // ======================================================================
@@ -501,7 +504,8 @@ async function tubexAiCascade(opts) {
 
   const attempts = [];
   if (env("GROQ_API_KEY")) {
-    for (const model of ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]) {
+    // 120b primeiro: o 20b dava títulos e descrições genéricos (03/12/2026).
+    for (const model of ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]) {
       attempts.push({
         provider: "groq", model, timeout: 30000,
         url: "https://api.groq.com/openai/v1/chat/completions", key: env("GROQ_API_KEY"),
@@ -523,8 +527,10 @@ async function tubexAiCascade(opts) {
       lean: { model, messages, temperature: opts.temperature, max_completion_tokens: baseTokens + extra }
     });
   }
-  if (!sensitive && env("OPENROUTER_API_KEY")) {
-    const models = (env("OPENROUTER_MODELS") || "openrouter/free").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 3);
+  // OpenRouter só entra com OPENROUTER_MODELS definido: o roteador openrouter/free
+  // sorteava modelos pequenos e piorava as respostas (03/12/2026).
+  if (!sensitive && env("OPENROUTER_API_KEY") && env("OPENROUTER_MODELS")) {
+    const models = env("OPENROUTER_MODELS").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 3);
     for (const model of models) {
       attempts.push({
         provider: "openrouter", model, timeout: 30000,
@@ -616,4 +622,32 @@ async function tubexAiCascade(opts) {
   }
   console.error("TubeX AI providers unavailable", lastFailure?.provider, lastFailure?.status, tag);
   return null;
+}
+
+// ---------- reforço de qualidade (só com a cascata ligada) ----------
+// Os modelos abertos (gpt-oss) tendem a títulos "de manual" (Guia, Descubra, Segredo,
+// "Tema: subtítulo"). Este bloco puxa para o padrão de criador brasileiro forte.
+function tubexQualityAddendum(kind) {
+  if (kind === "title") {
+    return `
+
+PADRÃO DE QUALIDADE (obrigatório, vale mais que qualquer regra genérica acima)
+- Antes de responder, escreva mentalmente pelo menos 12 opções e entregue só as mais fortes.
+- Mantenha o gancho do título original: a palavra-chave principal e o que dá força a ele (ex.: "NOVO", um número, uma promessa, uma palavra em MAIÚSCULAS). Se o original já é forte, as opções precisam ser no mínimo tão fortes, nunca mais "explicadas" e mornas.
+- Cada título precisa de um detalhe concreto tirado da descrição ou das tags (o mecanismo, o erro, o lugar, o número, o resultado) e não só o tema em palavras gerais.
+- Use ângulos diferentes entre as opções: promessa direta com a palavra-chave; contraste ou erro comum; curiosidade específica (deixa uma pergunta concreta no ar); mudança ou novidade.
+- Escreva como um criador brasileiro de sucesso escreveria: português natural e falado, entre 40 e 65 caracteres, com tensão. Pode usar MAIÚSCULAS em 1 ou 2 palavras de ênfase, como o original.
+- PROIBIDO: "Guia", "Passo a Passo", "Descubra", "Revela", "O Segredo", "Tudo sobre", "Dicas", "Aprenda", "Incrível", "Você Precisa Saber"; títulos no formato "Tema: explicação" (dois-pontos); Title Case em todas as palavras; termos de ferramenta (ex.: "YouTube Studio") que não sejam o assunto central; inglês desnecessário.
+- Releia cada título e pergunte: "eu clicaria nisso no meio de 20 vídeos?". Se a resposta for não, troque.`;
+  }
+  if (kind === "description") {
+    return `
+
+PADRÃO DE QUALIDADE (obrigatório)
+- As duas primeiras linhas aparecem na busca: coloque a frase-chave principal logo na primeira frase e diga o que a pessoa ganha assistindo, com um detalhe concreto do vídeo.
+- Use os fatos específicos da descrição atual (o método, os passos, os nomes, os números). Nada de frases que serviriam para qualquer vídeo.
+- PROIBIDO abrir com "Descubra", "Aprenda", "Neste vídeo", "Você sabia"; evite tom de propaganda e adjetivos vazios.
+- Hashtags em português, específicas do assunto (no máximo duas).`;
+  }
+  return "";
 }

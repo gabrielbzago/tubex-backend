@@ -3793,9 +3793,12 @@ tipo === "translate_metadata";
 const consultantMessage = `Você é um consultor sênior especialista em crescimento de canais no YouTube.
 
 Nunca responda superficialmente. Explique o problema, o motivo, ações concretas, um exemplo prático e o impacto esperado. Escreva como consultoria premium.`;
+// Títulos e descrições do editor pedem só o texto final: a mensagem de "consultoria"
+// fazia o modelo de raciocínio (gpt-oss) gastar tokens pensando em explicações.
+const isEditorTextTask = /^titulo/i.test(tipo) || tipo === "descricao" || tipo === "descricao_editor";
 const requestMessages = [
   { role: "system", content: systemPrompt },
-  ...((tipo === "growth_coach" || tipo === "translate_metadata") ? [] : [{ role: "system", content: consultantMessage }]),
+  ...((tipo === "growth_coach" || tipo === "translate_metadata" || isEditorTextTask) ? [] : [{ role: "system", content: consultantMessage }]),
   { role: "user", content: finalPrompt }
 ];
 const groqKey = String(process.env.GROQ_API_KEY || "").trim();
@@ -3816,13 +3819,28 @@ if (groqKey) {
           ...(useJson ? { response_format: { type: "json_object" } } : {}),
           messages: requestMessages,
           temperature,
-          max_tokens: Math.max(1, Math.min(Number(maxTokens) || 1200, 1200))
+          // gpt-oss é modelo de raciocínio: o limite de tokens inclui o raciocínio.
+          // Com 1200 fixos o raciocínio consumia tudo e a resposta vinha vazia
+          // ("Não foi possível gerar os títulos"). Damos folga e pedimos raciocínio curto.
+          max_completion_tokens: (Number(maxTokens) || 1200) + (isEditorTextTask ? 1000 : 1500),
+          reasoning_effort: (isEditorTextTask || tipo === "title_score" || tipo === "niche") ? "low" : "medium",
+          include_reasoning: false
         })
       });
       if (groqResponse.ok) {
-        data = await groqResponse.json();
-        console.info("TubeX AI provider: Groq", groqModel);
-        break;
+        const groqData = await groqResponse.json();
+        const groqText = String(groqData?.choices?.[0]?.message?.content || "").trim();
+        if (groqText) {
+          data = groqData;
+          console.info("TubeX AI provider: Groq", groqModel);
+          break;
+        }
+        // Resposta 200 sem texto (ex.: finish_reason "length"): não devolve vazio ao
+        // usuário, tenta o fallback (OpenAI) ou o próximo modelo Groq.
+        providerFailure = { provider: "groq", status: 200, detail: "empty_content:" + String(groqData?.choices?.[0]?.finish_reason || "") };
+        console.warn("Groq returned empty content; trying fallback", groqModel, groqData?.choices?.[0]?.finish_reason);
+        if (openAiKey) break;
+        continue;
       }
       const detail = (await groqResponse.text()).slice(0, 300);
       providerFailure = { provider: "groq", status: groqResponse.status, detail };

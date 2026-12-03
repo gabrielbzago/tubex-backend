@@ -211,9 +211,16 @@ Retorne somente a descrição pronta para colar, sem rótulo, aspas ou explicaç
           const attempt = await fetch("https://api.groq.com/openai/v1/chat/completions", {
             method: "POST",
             headers: { "Content-Type": "application/json", Authorization: `Bearer ${groqKey}` },
-            body: JSON.stringify({ model, messages, temperature: 0.6, max_tokens: 500 })
+            // gpt-oss gasta tokens raciocinando antes de responder: com 500 a resposta vinha vazia.
+            body: JSON.stringify({ model, messages, temperature: 0.6, max_completion_tokens: 1500, reasoning_effort: "low", include_reasoning: false })
           });
-          if (attempt.ok) { response = attempt; break; }
+          if (attempt.ok) {
+            const attemptData = await attempt.clone().json().catch(() => null);
+            if (String(attemptData?.choices?.[0]?.message?.content || "").trim()) { response = attempt; break; }
+            console.warn("Groq returned empty content; trying fallback", model, attemptData?.choices?.[0]?.finish_reason);
+            if (openAiKey) break;
+            continue;
+          }
           if (![400,404].includes(attempt.status)) break;
         } catch { break; }
       }

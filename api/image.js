@@ -1,3 +1,4 @@
+import { requireUser, consumeQuota } from "./_auth.js";
 // ======================================================
 // 🎨 TubeX — Image Generator ULTRA (OpenAI + Stability)
 // ======================================================
@@ -18,7 +19,7 @@ export default async function handler(req, res) {
 
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Content-Type, Authorization, x-client, x-api-key"
+    "Content-Type, x-api-key, authorization, x-client, x-tubex-version, x-tubex-principal-pass"
   );
 
   res.setHeader(
@@ -55,6 +56,12 @@ export default async function handler(req, res) {
       return res.status(400).json({ success: false, error: "invalid_json" });
     }
 
+    // [auth 2026-12-04] Login verificado: com token, email/plano vêm do servidor.
+    // Sem token: igual antes (transição) ou 401 com TUBEX_REQUIRE_AUTH=1.
+    if (!body || typeof body !== "object") body = {};
+    const auth = await requireUser(req, res, { route: "image", body });
+    if (!auth.ok) return;
+
     const { prompt, email, plan = "free", n } = body;
 
     if (!email) {
@@ -73,6 +80,8 @@ export default async function handler(req, res) {
     // ======================================================
     const mode = String(body.mode || "").toLowerCase();
     if (body.image && ["improve", "frame", "edit", "prompt"].includes(mode)) {
+      const modeQuota = await consumeQuota(auth, "image");
+      if (!modeQuota.allowed) return res.status(429).json({ success: false, error: "daily_limit", limit: modeQuota.limit, plan: auth?.plan || "free" });
       return handleImageMode(req, res, body, mode, email);
     }
 
@@ -143,6 +152,12 @@ const key = safePrompt.toLowerCase() + "_" + quantidade + "_" + plan;
     }
 
 
+
+ // [auth 2026-12-04] Cota diária de imagens no servidor (cache não conta).
+ const imageQuota = await consumeQuota(auth, "image");
+ if (!imageQuota.allowed) {
+   return res.status(429).json({ success: false, error: "daily_limit", limit: imageQuota.limit, plan: auth?.plan || "free" });
+ }
 
  // ======================================================
 // 🔁 DEDUPE (CORRIGIDO)
@@ -449,11 +464,13 @@ function tubexExtractCreatorRequest(text) {
 }
 
 
-function tubexThumbPrompt(mode, prompt, title) {
+function tubexThumbPrompt(mode, prompt, title, currentScoreRaw) {
   const t = tubexClean(title, 120);
   const raw = String(prompt || "");
   const creatorRequest = tubexExtractCreatorRequest(raw);
   const user = tubexClean(raw, 2500);
+  const currentScore = Number(currentScoreRaw);
+  const alreadyStrong = Number.isFinite(currentScore) && currentScore >= 75;
   const common = [
     "Rules for a high-CTR YouTube thumbnail (16:9): one clear focal point, strong contrast, saturated but coherent colors, simple background, sharp and readable on a phone.",
     "Use at most one short headline of up to four words, derived from the requested idea or video context; do not add unrelated wording.",
@@ -461,8 +478,12 @@ function tubexThumbPrompt(mode, prompt, title) {
   ].join("\n");
 
   if (mode === "improve") {
-    return "Improve this existing thumbnail while keeping its subject and promise. Creator's exact additional request: " +
-      (creatorRequest || "keep the existing meaning") + "\nVideo title: " + t + "\nContext: " + user + "\n" + common;
+    const preservation = alreadyStrong
+      ? "This source thumbnail already has a strong estimated visual score (" + currentScore + "/100). Make a conservative polish pass only: preserve the exact same face/person, pose, crop, camera angle, background, colors, objects, text, typography, layout, and story. Do not add, remove, replace, move, or redraw any element. Only subtly improve sharpness, lighting, contrast, and readability."
+      : "Improve the existing thumbnail, but preserve the same face/person, scene, key objects, colors, text, and visual identity. Make restrained clarity, lighting, contrast, and readability improvements; do not invent a new scene or replace elements.";
+    return "Optimize the supplied image itself; do not create a different cover. " + preservation +
+      "\nCreator's exact additional request: " + (creatorRequest || "no additional changes") +
+      "\nVideo title (context only): " + t + "\n" + common;
   }
   if (mode === "frame") {
     return "Turn the supplied video frame into a professional YouTube thumbnail. Preserve its actual scene and person; do not replace them. Creator's exact request: " +
@@ -495,7 +516,7 @@ async function handleImageMode(req, res, body, mode, email) {
     return res.status(429).json({ success: false, error: "rate_limit" });
   }
 
-  const finalPrompt = tubexThumbPrompt(mode, body.prompt, body.title);
+  const finalPrompt = tubexThumbPrompt(mode, body.prompt, body.title, body.currentScore);
   global.__tubexImgBusy[who] = Date.now();
 
   const fails = [];

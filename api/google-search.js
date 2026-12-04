@@ -1,3 +1,4 @@
+import { requireUser } from "./_auth.js";
 // ============================================================
 // TubeX — Google SERP Verification Backend v1
 // api/google-search.js
@@ -26,7 +27,7 @@ function setCors(res, origin) {
   );
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Content-Type,x-api-key"
+    "Content-Type, x-api-key, authorization, x-client, x-tubex-version, x-tubex-principal-pass"
   );
 }
 
@@ -417,6 +418,11 @@ export default async function handler(
       error: "unauthorized"
     });
   }
+
+  // [auth 2026-12-04] Login verificado. Sem token: igual antes (transição, só log)
+  // ou 401 com TUBEX_REQUIRE_AUTH=1. O site usa x-tubex-server-key.
+  const auth = await requireUser(req, res, { route: "google-search" });
+  if (!auth.ok) return;
 
   if (
     req.method !== "POST"

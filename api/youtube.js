@@ -1,3 +1,4 @@
+import { requireUser } from "./_auth.js";
 
 // =========================================================
 // 🔎 KEYWORD SEARCH INTEREST — FREE / TRANSPARENT MODE
@@ -928,7 +929,7 @@ export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Access-Control-Allow-Credentials", "true");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-api-key");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-api-key, authorization, x-client, x-tubex-version, x-tubex-principal-pass");
 
   if (req.method === "OPTIONS") {
     return res.status(200).end();
@@ -1042,6 +1043,12 @@ async function fetchGoogleVerification(keyword) {
     const body = typeof req.body === "string"
       ? JSON.parse(req.body)
       : req.body;
+
+    // [auth 2026-12-04] Login verificado: com token, o plano (body.plan) vem do
+    // servidor. Sem token: igual antes (transição) ou 401 com TUBEX_REQUIRE_AUTH=1.
+    // O site chama servidor→servidor com x-tubex-server-key (plano já conferido lá).
+    const auth = await requireUser(req, res, { route: "youtube:" + String(body?.mode || "seo"), body });
+    if (!auth.ok) return;
 const accessToken =
     body?.accessToken || "";
 
@@ -1329,29 +1336,9 @@ if(
     global.tubexSeoCache = global.tubexSeoCache || {};
     global.tubexChannelCache = global.tubexChannelCache || {};
 
-    const normalizedPlan = String(body?.plan || "free").toLowerCase().trim();
+    const normalizedPlan = String(body?.plan || "free").toLowerCase();
     const cachePlan = normalizedPlan === "owner" ? "expert" : normalizedPlan;
-    // A chave representa todos os parâmetros que alteram o pipeline SEO.
-    // Mantemos o termo exato (sem lower-case) para nunca misturar consultas
-    // diferentes por normalização agressiva. O modo SEO é isolado dos demais.
-    const seoCacheIdentity = keyword ? JSON.stringify({
-      version: "seo_v8_exact_query",
-      mode: "seo",
-      keyword: String(keyword).trim(),
-      // Campos de contexto entram na identidade mesmo quando opcionais:
-      // se a interface enviar título/região/idioma/categoria, uma alteração
-      // nesses dados nunca reaproveita o resultado de outra pesquisa.
-      title: String(body?.title || body?.videoTitle || "").trim(),
-      category: String(body?.category || "").trim(),
-      niche: String(body?.niche || "").trim(),
-      context: String(body?.context || "").trim(),
-      language: String(body?.language || body?.relevanceLanguage || "").trim(),
-      region: String(body?.region || body?.country || body?.regionCode || "").trim(),
-      plan: cachePlan
-    }) : "";
-    const cacheKey = seoCacheIdentity
-      ? `seo_v8_${createHash("sha256").update(seoCacheIdentity).digest("hex")}`
-      : null;
+    const cacheKey = keyword ? `seo_v7_contextual_related_${cachePlan}_${keyword.toLowerCase()}` : null;
 
     // O cache SEO só pode atender ao modo SEO padrão.
     // Modos isolados (tags, keyword_insights etc.) nunca devem receber
@@ -1414,7 +1401,7 @@ if(
       }
 
       global.tubexKeywordInsightsCache = global.tubexKeywordInsightsCache || {};
-      const insightCacheKey = "v2_" + createHash("sha256").update(JSON.stringify({ mode: "keyword_insights", query: String(query).trim() })).digest("hex");
+      const insightCacheKey = "v1_" + normalizeInsight(query);
       const cachedInsight = global.tubexKeywordInsightsCache[insightCacheKey];
       if (cachedInsight && cachedInsight.expires > Date.now()) {
         return res.status(200).json({ ...cachedInsight.data, cached: true });
@@ -1528,7 +1515,7 @@ if(
       }
 
       global.tubexTagSuggestionsCache = global.tubexTagSuggestionsCache || {};
-      const tagCacheKey = "v6_context_" + createHash("sha256").update(JSON.stringify({ mode: "tag_suggestions", query: String(query).trim() })).digest("hex");
+      const tagCacheKey = "v5_context_" + query.toLocaleLowerCase("pt-BR");
       const cachedTags = global.tubexTagSuggestionsCache[tagCacheKey];
       if (cachedTags && cachedTags.expires > Date.now() && Array.isArray(cachedTags.tags) && cachedTags.tags.length) {
         return res.status(200).json({

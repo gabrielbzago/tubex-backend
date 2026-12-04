@@ -1,3 +1,4 @@
+import { requireUser } from "./_auth.js";
 /**
  * TubeX — Google Trends backend
  *
@@ -16,8 +17,6 @@ const CACHE_VERSION = "v7";
 const cache =
   globalThis.__tubexGoogleTrendsCacheV2 ||
   (globalThis.__tubexGoogleTrendsCacheV2 = new Map());
-const rateLimitState = globalThis.__tubexGoogleTrendsRateLimit ||
-  (globalThis.__tubexGoogleTrendsRateLimit = { until: 0 });
 
 function stripXssi(text) {
   return String(text || "")
@@ -140,15 +139,15 @@ async function requestJson(url, options = {}) {
     await response.text();
 
   if (!response.ok) {
-    const error = new Error(
-      response.status === 429
-        ? "Google Trends limitou temporariamente as consultas. Aguarde cerca de 1 minuto."
-        : `Google Trends HTTP ${response.status}`
-    );
-    error.status = response.status;
-    throw error;
-  }
+    const detail = text
+      .replace(/^\\s+|\\s+$/g, "")
+      .slice(0, 300);
 
+    throw new Error(
+      `Google Trends HTTP ${response.status}` +
+      (detail ? `: ${detail}` : "")
+    );
+  }
   let json;
 
   try {
@@ -328,15 +327,10 @@ async function requestJsonText(
     await response.text();
 
   if (!response.ok) {
-    const error = new Error(
-      response.status === 429
-        ? "Google Trends limitou temporariamente as consultas. Aguarde cerca de 1 minuto."
-        : `Google Trends warmup HTTP ${response.status}`
+    throw new Error(
+      `Google Trends warmup HTTP ${response.status}`
     );
-    error.status = response.status;
-    throw error;
   }
-
   return {
     text,
     headers: response.headers
@@ -507,11 +501,6 @@ async function fetchGoogleTrend(
         error?.message || error
       );
 
-      if(Number(error?.status)===429||/HTTP 429|too many requests|rate.?limit/i.test(String(error?.message||''))){
-        lastError=Object.assign(error,{status:429});
-        break;
-      }
-
       if(attempt < attempts){
         const waitMs =
           range === "30d"
@@ -527,7 +516,7 @@ async function fetchGoogleTrend(
     }
   }
 
-  if(Number(lastError?.status)===429){throw lastError;}
+
 
   // Important: 7d and 30d now get the same real-data fallback
   // previously reserved for 12m. No zeros and no synthetic values.
@@ -572,7 +561,7 @@ export default async function handler(req, res) {
 
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Content-Type,x-api-key"
+    "Content-Type, x-api-key, authorization, x-client, x-tubex-version, x-tubex-principal-pass"
   );
 
   res.setHeader(
@@ -600,6 +589,11 @@ export default async function handler(req, res) {
       error: "unauthorized"
     });
   }
+
+  // [auth 2026-12-04] Login verificado. Sem token: igual antes (transição, só log)
+  // ou 401 com TUBEX_REQUIRE_AUTH=1. O site usa x-tubex-server-key.
+  const auth = await requireUser(req, res, { route: "trends" });
+  if (!auth.ok) return;
 
   try {
 
@@ -664,11 +658,6 @@ export default async function handler(req, res) {
       });
     }
 
-    if(rateLimitState.until>Date.now()){
-      res.setHeader("Retry-After","60");
-      return res.status(429).json({success:false,error:"trends_rate_limited",rateLimited:true,message:"Google Trends limitou consultas temporariamente. Aguarde cerca de 1 minuto."});
-    }
-
     const trend =
       await fetchGoogleTrend(
         keyword,
@@ -722,14 +711,6 @@ export default async function handler(req, res) {
     const message =
       error?.message ||
       "google_trends_failed";
-    const rateLimited=Number(error?.status)===429||/HTTP 429|too many requests|rate.?limit/i.test(String(message));
-    if(rateLimited){
-      rateLimitState.until=Date.now()+60_000;
-      res.setHeader("Retry-After","60");
-      const data={success:false,error:"trends_rate_limited",rateLimited:true,message:"Google Trends limitou consultas temporariamente. Aguarde cerca de 1 minuto."};
-      return res.status(429).json(data);
-    }
-
     const status =
       message.includes("dados suficientes") ||
       message.includes("série degenerada")

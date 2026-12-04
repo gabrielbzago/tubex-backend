@@ -1,3 +1,4 @@
+import { requireUser, consumeQuota } from "./_auth.js";
 export default async function handler(req, res) {
 
   const origin = req.headers.origin || "*";
@@ -7,7 +8,7 @@ export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Content-Type, x-api-key, authorization, x-client"
+    "Content-Type, x-api-key, authorization, x-client, x-tubex-version, x-tubex-principal-pass"
   );
   res.setHeader("Vary", "Origin");
 
@@ -44,8 +45,9 @@ if (client === "tubex-extension-v1") {
 // Workspace Web
 else if (client === "tubex-workspace") {
 
-  // autenticação será feita pelo login do Workspace
-  // não exige API_KEY
+  // [auth 2026-12-04] Antes passava sem chave e sem login. Agora exige login
+  // verificado (Authorization: Bearer <token Supabase/Google>): conferido logo
+  // depois de ler o corpo (requireUser). Nenhum cliente atual usa este x-client.
 
 }
 
@@ -100,6 +102,18 @@ try {
 }
 
 // ======================================================
+// 🔐 LOGIN VERIFICADO [auth 2026-12-04]
+// Com token válido: email/plan/userId do corpo são trocados pelos do servidor.
+// Sem token: igual antes (transição) ou 401 com TUBEX_REQUIRE_AUTH=1.
+// ======================================================
+if (!body || typeof body !== "object") body = {};
+const auth = await requireUser(req, res, { route: "ai:" + String(body?.tipo || ""), body });
+if (!auth.ok) return;
+if (client === "tubex-workspace" && !auth.user && !auth.trusted) {
+  return res.status(401).json({ success: false, error: "login_required", text: "" });
+}
+
+// ======================================================
 // 👤 IDENTIDADE
 // ======================================================
 let prompt = body?.prompt;
@@ -129,7 +143,7 @@ const userKey = userId !== "guest" ? userId : ip;
 // Cascata de IAs (2026-12-03): desligada por padrão; ver tubexAiCascade no fim do arquivo.
 // v4.4.65: Creator Workspace tem rota própria (cw_*), com prompts e JSON próprios.
 if (/^cw_/.test(String(tipo))) {
-  return tubexCreatorWorkspaceRoute(res, body, userKey);
+  return tubexCreatorWorkspaceRoute(res, body, userKey, auth);
 }
 const tubexCascadeOn = await tubexAiCascadeEnabled();
 
@@ -3513,6 +3527,12 @@ if (global.__rateLimit[userKey].length >= 15) {
 }
 global.__rateLimit[userKey].push(rateNow);
 
+// [auth 2026-12-04] Cota diária no servidor (só com login verificado). Cache não chega aqui.
+const aiQuota = await consumeQuota(auth, "ai");
+if (!aiQuota.allowed) {
+  return res.status(429).json({ success: false, error: "daily_limit", limit: aiQuota.limit, plan: auth?.plan || "free", text: "" });
+}
+
 // ======================================================
 // 🤖 OPENAI
 // ======================================================
@@ -5545,7 +5565,7 @@ function cwNormalize(tipo, parsed, p) {
   return null;
 }
 
-async function tubexCreatorWorkspaceRoute(res, body, userKey) {
+async function tubexCreatorWorkspaceRoute(res, body, userKey, auth = null) {
   const tipo = String(body?.tipo || "");
   if (!CW_TIPOS.has(tipo)) {
     return res.status(400).json({ success: false, cw: 2, error: "cw_unknown_type", text: "" });
@@ -5570,6 +5590,12 @@ async function tubexCreatorWorkspaceRoute(res, body, userKey) {
   }
   hits.push(now);
   global.__cwRate[userKey] = hits;
+
+  // [auth 2026-12-04] Cota diária no servidor (só com login verificado).
+  const cwQuota = await consumeQuota(auth, "ai");
+  if (!cwQuota.allowed) {
+    return res.status(429).json({ success: false, cw: 2, error: "daily_limit", limit: cwQuota.limit, plan: auth?.plan || "free", text: "" });
+  }
 
   const spec = cwBuildRequest(tipo, p);
   if (!spec) return res.status(400).json({ success: false, cw: 2, error: "cw_unknown_type", text: "" });

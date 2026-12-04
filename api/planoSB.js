@@ -1,5 +1,6 @@
 import Stripe from "stripe";
 import { createClient } from "@supabase/supabase-js";
+import { requireUser, planPayloadFor, issuePrincipalPass, isBrandEmail } from "./_auth.js";
 
 // ======================================================
 // 🔥 SUPABASE
@@ -139,57 +140,9 @@ async function handleCheckout(req, res){
     });
   }
 }
-// Legend/Corporate (futuros): para versões da extensão que ainda não conhecem
-// o nome, o plano efetivo é "expert" e o nome real vai em tier_name.
-const EXPERT_EQUIVALENT_PLANS = new Set(["legend", "corporate"]);
-
-// ======================================================
-// 🤝 EQUIPE DE AGÊNCIA (TubeX 4.4.61)
-// Tabela tubex_agency_members (migração 20261203_tubex_agency.sql).
-// Quem não tem plano pago próprio e está na equipe ativa de um dono com
-// plano de agência recebe o plano "expert" + team {owner_email, role}.
-// Por enquanto só o owner do TubeX pode ter equipe ("agency" fica pronto
-// para o plano futuro). Erro aqui nunca derruba a consulta: cai no free.
-// ======================================================
-const TEAM_OWNER_EMAILS = new Set(
-  ["gabrielbzago@gmail.com", process.env.TUBEX_OWNER_EMAIL || ""]
-    .map(v => String(v).trim().toLowerCase()).filter(Boolean)
-);
-const AGENCY_PLANS = new Set(["owner", "agency"]);
-
-async function teamPlanFor(email){
-  try{
-    const { data: m, error } = await supabase
-      .from("tubex_agency_members")
-      .select("owner_email, role")
-      .eq("member_email", email)
-      .eq("status", "active")
-      .order("created_at", { ascending: true })
-      .limit(1)
-      .maybeSingle();
-    if (error || !m?.owner_email) return null;
-    const owner = String(m.owner_email).toLowerCase().trim();
-    let ok = TEAM_OWNER_EMAILS.has(owner);
-    if (!ok) {
-      const { data: o } = await supabase.from("users").select("plan,status").ilike("email", owner).maybeSingle();
-      const op = String(o?.plan || "").toLowerCase().trim();
-      const os = String(o?.status || "").toLowerCase().trim();
-      ok = op === "owner" || (AGENCY_PLANS.has(op) && ["active","approved","trialing","past_due"].includes(os));
-    }
-    if (!ok) return null;
-    // Último acesso (best effort, não espera).
-    supabase.from("tubex_agency_members").update({ last_seen_at: new Date().toISOString() })
-      .eq("member_email", email).eq("owner_email", owner).then(() => {}, () => {});
-    return {
-      success: true, fallback: false, source: "agency_team", email,
-      plan: "expert", plano: "expert", tier_name: "agency_team", status: "active",
-      team: { owner_email: owner, role: m.role === "viewer" ? "viewer" : "editor" }
-    };
-  }catch(e){
-    console.warn("⚠ team lookup:", e?.message || e);
-    return null;
-  }
-}
+// [auth 2026-12-04] A busca do plano (users + planilha de teste + equipe de agência)
+// foi para _auth.js (planPayloadFor), sem mudar o resultado, para as outras rotas
+// usarem a mesma regra com o e-mail verificado.
 
 // ======================================================
 // 🚀 HANDLER
@@ -201,7 +154,7 @@ export default async function handler(req, res){
   // ====================================================
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-api-key");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-api-key, authorization, x-client, x-tubex-version, x-tubex-principal-pass");
 
   // ====================================================
   // 🔁 PRE-FLIGHT
@@ -267,9 +220,21 @@ export default async function handler(req, res){
     }
 
     // ==================================================
-    // 📧 EMAIL
+    // 🔐 LOGIN VERIFICADO [auth 2026-12-04]
+    // Com token (Authorization: Bearer), o e-mail do corpo só vale se for da
+    // própria pessoa (login, identidades, e-mails vinculados pelo servidor ou o
+    // principal do canal de marca com passe). Senão vale o e-mail verificado.
+    // Sem token: igual antes (transição), ou 401 com TUBEX_REQUIRE_AUTH=1.
     // ==================================================
+    const auth = await requireUser(req, res, { route: "planoSB" });
+    if (!auth.ok) return;
+
     let email = body?.email;
+
+    if (auth.user) {
+      const asked = String(email || "").toLowerCase().trim();
+      email = asked && auth.user.emails.includes(asked) ? asked : auth.user.planEmail;
+    }
 
     if(!email){
 
@@ -286,242 +251,23 @@ export default async function handler(req, res){
 
     console.log(
       "📧 consultando plano:",
-      email
+      email,
+      auth.user ? `(verificado: ${auth.user.source})` : auth.trusted ? "(servidor)" : "(sem token)"
     );
 
-console.log(
-  "🔥 ENV:",
-  {
-    hasUrl:
-      !!process.env.SUPABASE_URL,
+    const payload = await planPayloadFor(email);
 
-    hasKey:
-      !!process.env.SUPABASE_SERVICE_ROLE_KEY,
-
-    hasInternal:
-      !!process.env.INTERNAL_API_KEY
-  }
-);
-
-    // ==================================================
-    // 🔥 SUPABASE QUERY
-    // ==================================================
-    const {
-      data,
-      error
-    } = await supabase
-      .from("users")
-      .select(`
-        email,
-        plan,
-        status,
-        affiliate_code,
-        stripe_customer_id
-      `)
-     .ilike("email", email)
-.maybeSingle();
-
-    // ==================================================
-    // ⚠️ ERROR
-    // ==================================================
-    if(error){
-
-      console.error(
-        "💥 supabase error:",
-        error
-      );
-
-      // Erro técnico: não sabemos o plano. success:false faz a extensão manter
-      // o plano em cache em vez de rebaixar o assinante para FREE.
-      return res.status(200).json({
-        success:false,
-        error:"plan_lookup_failed",
-        fallback:true
-      });
-
+    // Conta principal (e-mail normal) verificada: devolve o passe que o canal de
+    // marca do mesmo navegador usa para herdar este plano.
+    if (auth.user && auth.user.email && !isBrandEmail(auth.user.email) && !auth.user.principal) {
+      const pass = issuePrincipalPass(auth.user.email);
+      if (pass) {
+        payload.principal_pass = pass;
+        payload.principal_email = auth.user.email;
+      }
     }
 
-   // ==================================================
-// 🚫 USER NOT FOUND
-// ==================================================
-if(!data){
-
-  // ==============================================
-  // 📄 FALLBACK SHEETS (só teste/homologação)
-  // [fix planilha 2026-12-03] O Supabase é a fonte oficial. A planilha é
-  // só para testes manuais do Gabriel e fica DESLIGADA em produção.
-  // Liga com a variável da Vercel TUBEX_SHEETS_FALLBACK=1. Antes, todo
-  // e-mail fora do Supabase consultava a planilha, e o Apps Script dela
-  // gravava linhas sozinho (ex.: baurutec = start).
-  // ==============================================
-  if (String(process.env.TUBEX_SHEETS_FALLBACK || "").trim() === "1" && process.env.SHEETS_URL) try{
-
-    const sheetRes = await fetch(
-
-      process.env.SHEETS_URL +
-
-      `?email=${encodeURIComponent(email)}`
-
-    );
-
-    const sheetData =
-      await sheetRes.json();
-
-    console.log(
-      "📄 SHEETS FALLBACK:",
-      sheetData
-    );
-
-    // ============================================
-    // ✅ ACHOU NO SHEETS
-    // ============================================
-    if(
-      sheetData &&
-      sheetData.plano &&
-      sheetData.plano !== "free"
-    ){
-
-      return res.status(200).json({
-
-        success:true,
-
-        fallback:true,
-
-        source:"sheets",
-
-        email,
-
-        plan: String(
-          sheetData.plano
-        )
-        .toLowerCase()
-        .trim(),
-
-        status:"approved"
-
-      });
-
-    }
-
-  }catch(err){
-
-    console.warn(
-      "⚠ fallback sheets error:",
-      err
-    );
-
-  }
-
-  // ==============================================
-  // 🤝 EQUIPE DE AGÊNCIA
-  // ==============================================
-  const teamNotFound = await teamPlanFor(email);
-  if (teamNotFound) return res.status(200).json(teamNotFound);
-
-  // ==============================================
-  // 🚫 FREE FINAL
-  // ==============================================
-  return res.status(200).json({
-
-    success:true,
-
-    plan:"free",
-    plano:"free",
-
-    fallback:false
-
-  });
-
-}
-
-    // ==================================================
-    // 📦 DATA
-    // ==================================================
-    let plan = String(
-      data.plan || "free"
-    )
-    .toLowerCase()
-    .trim();
-
-    if(plan === "basic" || plan === "starter"){
-      plan = "start";
-    }
-
-    let tierName = plan;
-    if(EXPERT_EQUIVALENT_PLANS.has(plan)){
-      plan = "expert";
-    }
-
-    const status = String(
-      data.status || "inactive"
-    )
-    .toLowerCase()
-    .trim();
-
-    // O plano owner é permanente e não depende do status de cobrança.
-    if (plan === "owner") {
-      return res.status(200).json({
-        success: true,
-        fallback: false,
-        email: data.email,
-        plan: "owner",
-        plano: "owner",
-        status: "active",
-        affiliate_code: data.affiliate_code || null,
-        stripe_customer_id: data.stripe_customer_id || null
-      });
-    }
-
-    // ==================================================
-    // 🚫 INACTIVE
-    // ==================================================
-// trialing/past_due: assinatura ainda válida (teste ou Stripe tentando cobrar
-// de novo). O webhook já trata esses status como período de carência.
-if(
-  !["active","approved","trialing","past_due"].includes(status)
-){
-
-  const teamInactive = await teamPlanFor(email);
-  if (teamInactive) return res.status(200).json(teamInactive);
-
-  return res.status(200).json({
-    success:true,
-    plan:"free",
-    status,
-    fallback:false
-  });
-
-}
-
-    if (plan === "free") {
-      const teamFree = await teamPlanFor(email);
-      if (teamFree) return res.status(200).json(teamFree);
-    }
-
-    // ==================================================
-    // ✅ SUCCESS
-    // ==================================================
-    return res.status(200).json({
-
-      success:true,
-
-      fallback:false,
-
-      email:data.email,
-
-      plan,
-      plano:plan,
-      tier_name:tierName,
-
-      status,
-
-      affiliate_code:
-        data.affiliate_code || null,
-
-      stripe_customer_id:
-        data.stripe_customer_id || null
-
-    });
+    return res.status(200).json(payload);
 
   }catch(e){
 

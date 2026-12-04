@@ -316,7 +316,8 @@ async function findUsersByEmail(email) {
     .select(
       "id,email,name,plan,status,subscription_status,stripe_customer_id,stripe_subscription_id,updated_at"
     )
-    .ilike("email", normalized)
+    // _ e % são curingas no ILIKE (e "_" é comum em e-mail): escapa para casar exato.
+    .ilike("email", normalized.replace(/[\\%_]/g, ch => `\\${ch}`))
     .limit(20);
 
   if (error) throw error;
@@ -435,6 +436,10 @@ async function saveUserState({
       stripe_subscription_id: subscriptionId
     };
 
+    // Linha que vai receber o plano. Normalmente a mesma; muda quando o cliente
+    // trocou o e-mail na Stripe para um e-mail que já tem conta TubeX.
+    let targetUser = existingUser;
+
     if (normalizedEmail) {
       const emailOwners = await findUsersByEmail(normalizedEmail);
       const conflict = emailOwners.find(row => row.id !== existingUser.id);
@@ -442,11 +447,47 @@ async function saveUserState({
       if (!conflict) {
         updateData.email = normalizedEmail;
       } else {
-        console.warn("⚠ E-mail já pertence a outro usuário TubeX.", {
-          existingUserId: existingUser.id,
-          conflictingUserId: conflict.id,
-          email: normalizedEmail
-        });
+        // [fix troca de e-mail 2026-12-04] O e-mail novo já tem uma linha (ex.: conta
+        // Free criada no login do site). Se essa linha não pertence a outro cliente
+        // da Stripe (e não é owner), a assinatura passa para ela e a linha antiga
+        // (e-mail velho) volta a Free. Antes só registrava um aviso e o plano
+        // ficava preso no e-mail antigo.
+        const conflictCustomer = String(conflict.stripe_customer_id || "").trim();
+        const conflictPlan = String(conflict.plan || "").toLowerCase().trim();
+        const canTransfer =
+          conflictPlan !== "owner" &&
+          (!conflictCustomer || conflictCustomer === String(canonicalCustomerId || ""));
+
+        if (canTransfer) {
+          // 1) solta a assinatura da linha antiga (evita duas linhas com o mesmo cliente)
+          const { error: releaseError } = await supabase
+            .from("users")
+            .update({
+              updated_at: now,
+              plan: "free",
+              status: "canceled",
+              subscription_status: "free",
+              stripe_customer_id: null,
+              stripe_subscription_id: null
+            })
+            .eq("id", existingUser.id);
+          if (releaseError) throw releaseError;
+
+          console.log("🔁 ASSINATURA MOVIDA PARA O E-MAIL NOVO", {
+            fromUserId: existingUser.id,
+            fromEmail: existingUser.email,
+            toUserId: conflict.id,
+            toEmail: normalizedEmail,
+            customerId: canonicalCustomerId
+          });
+          targetUser = conflict;
+        } else {
+          console.warn("⚠ E-mail já pertence a outro usuário TubeX.", {
+            existingUserId: existingUser.id,
+            conflictingUserId: conflict.id,
+            email: normalizedEmail
+          });
+        }
       }
     }
 
@@ -455,13 +496,13 @@ async function saveUserState({
     const { error } = await supabase
       .from("users")
       .update(updateData)
-      .eq("id", existingUser.id);
+      .eq("id", targetUser.id);
 
     if (error) throw error;
 
     console.log("✅ SUPABASE UPDATE", {
-      userId: existingUser.id,
-      email: updateData.email || existingUser.email,
+      userId: targetUser.id,
+      email: updateData.email || targetUser.email,
       plan,
       status,
       subscriptionStatus: plan,
@@ -469,7 +510,7 @@ async function saveUserState({
       customerId: canonicalCustomerId
     });
 
-    return existingUser.id;
+    return targetUser.id;
   }
 
   const insertData = {

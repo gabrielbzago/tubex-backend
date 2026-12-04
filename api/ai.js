@@ -1963,7 +1963,13 @@ Formato obrigatório:
 
 else if (tipo === "channel_competitor_radar") {
 
+// v4.4.62: idioma travado em português do Brasil (os modelos gpt-oss respondiam em inglês
+// quando os títulos dos concorrentes estavam em inglês ou as chaves do JSON eram em inglês).
+const radarLang = tubexRadarLanguage(body, context);
+
 finalPrompt = `
+IDIOMA OBRIGATÓRIO: escreva TODOS os textos do JSON em ${radarLang.name}. Mesmo que títulos, descrições ou nomes dos concorrentes estejam em inglês ou outro idioma, sua análise deve ser 100% em ${radarLang.name}. Só mantenha no idioma original os nomes de canais e títulos citados entre aspas.
+
 Você é o estrategista de crescimento do TubeX.
 
 Compare o canal do usuário com os concorrentes abaixo. Eles foram selecionados por relevância temática e sinais públicos, mas você deve validar a proximidade pelo conjunto dos títulos, assuntos e métricas recebidas.
@@ -1992,8 +1998,14 @@ REGRAS CRÍTICAS:
 - As dicas de IA devem ser específicas para este canal e para estes concorrentes.
 - Não recomende copiar títulos ou formatos literalmente.
 
-Retorne SOMENTE JSON válido neste formato:
+- Cada item deve ser concreto e citar o assunto, o concorrente ou o número real que o sustenta. Nada de frases genéricas como "melhore suas thumbnails" ou "seja consistente".
+- Em "competitorInsights", use exatamente os nomes dos canais recebidos e só os canais da lista.
+- Em "videoIdeas", proponha vídeos que o usuário consegue gravar, com título pronto (até 70 caracteres) e o motivo baseado nos dados.
+- "verdict" é um resumo executivo de 2 frases: onde o canal está hoje frente aos concorrentes e o movimento mais importante agora.
+
+Retorne SOMENTE JSON válido neste formato (as chaves ficam em inglês, mas TODOS os valores em ${radarLang.name}):
 {
+  "verdict":"",
   "standoutName":"",
   "standoutReason":"",
   "contentApproach":"",
@@ -2003,14 +2015,20 @@ Retorne SOMENTE JSON válido neste formato:
   "strengths":[""],
   "gaps":[""],
   "opportunities":[""],
+  "quickWins":[""],
   "actionPlan":[""],
   "titleAngles":[""],
   "seriesIdeas":[""],
+  "videoIdeas":[{"title":"","angle":"","why":""}],
+  "competitorInsights":[{"name":"","whyItWorks":"","lesson":"","threat":"alta|média|baixa"}],
   "aiPrompts":[""]
 }
 
 Gere pelo menos 4 itens em strengths, gaps, opportunities e actionPlan quando os dados permitirem.
-Gere pelo menos 3 itens em dominantTopics, competitorPatterns, titleAngles, seriesIdeas e aiPrompts.
+Gere pelo menos 3 itens em dominantTopics, competitorPatterns, quickWins, titleAngles, seriesIdeas, videoIdeas e aiPrompts.
+Gere 1 item em competitorInsights para cada concorrente recebido (no máximo 10).
+
+Lembrete final: responda somente em ${radarLang.name}. Uma resposta em inglês será descartada.
 `;
 
 }
@@ -3307,7 +3325,7 @@ tipo === "tituloSEO" || tipo === "tituloSEO_panel"
 
 : [
 
-    (tipo === "niche" ? "niche_v8_taxonomy" : "v7"),
+    (tipo === "niche" ? "niche_v8_taxonomy" : tipo === "channel_competitor_radar" ? "radar_v2_" + tubexRadarLanguage(body, context).code : "v7"),
 
     userId,
 
@@ -3577,6 +3595,7 @@ Você é um estrategista sênior de crescimento no YouTube e analista competitiv
 Sua função é comparar um canal com concorrentes que realmente atuam no mesmo micro-nicho.
 Use SOMENTE os dados recebidos. Não invente métricas, vídeos ou fatos.
 Não confunda tamanho do canal com qualidade. Priorize relevância temática, padrões de conteúdo, abordagem, diferenciação e sinais públicos de performance.
+Escreva todos os valores do JSON em ${tubexRadarLanguage(body, context).name}, nunca em inglês (a não ser que o idioma pedido seja inglês).
 Sempre responda exclusivamente JSON válido.
 Nunca use markdown fora do JSON.
 `;
@@ -3777,6 +3796,8 @@ const useJson =
 
 tipo === "seo_workspace" ||
 
+tipo === "channel_competitor_radar" ||
+
 tipo === "tubex_insight" ||
 
 tipo === "niche" ||
@@ -3824,7 +3845,16 @@ if (tubexCascadeOn) {
     "descricao", "descricao_editor", "title_score", "ideas", "seo_workspace",
     "viral_content", "script_generator", "thumbnail_prompt", "advanced_tags", "outliers_ideas"
   ]);
-  const cascadeResult = await tubexAiCascade({
+  // Títulos: 2 etapas (gerar 12 → editor-chefe reescreve). Se falhar, cai na chamada única.
+  const tubexTitleRecommendation = ["recommendation","recomendation","recomendacao","recomendação","suggested","browse"].includes(titleFocus);
+  const titlePipelineResult = /^titulo/i.test(tipo)
+    ? await tubexTitlePipeline({
+        title: prompt, description: editorContext.description, tags: editorContext.tags,
+        recommendationMode: tubexTitleRecommendation, count: tipo.endsWith("_panel") ? 1 : 4,
+        openAiModel: model
+      })
+    : null;
+  const cascadeResult = titlePipelineResult?.allFailed ? null : titlePipelineResult || await tubexAiCascade({
     messages: requestMessages,
     temperature,
     maxTokens,
@@ -4486,8 +4516,17 @@ if (tipo === "channel_competitor_radar") {
     if (start >= 0 && end > start) clean = clean.slice(start, end + 1);
 
     const parsed = JSON.parse(clean);
-    const arr = k => Array.isArray(parsed[k]) ? parsed[k].map(x => String(x || "").trim()).filter(Boolean).slice(0, 10) : [];
-    const result = {
+    const arr = k => Array.isArray(parsed[k]) ? parsed[k].map(x => String(typeof x === "string" ? x : (x?.text || x?.title || "")).trim()).filter(Boolean).slice(0, 10) : [];
+    const objArr = (k, fields) => Array.isArray(parsed[k]) ? parsed[k]
+      .filter(x => x && typeof x === "object")
+      .map(x => Object.fromEntries(fields.map(f => [f, String(x[f] || "").trim().slice(0, 400)])))
+      .filter(x => fields.some(f => x[f]))
+      .slice(0, 10) : [];
+    let result = {
+      verdict: String(parsed.verdict || "").trim(),
+      quickWins: arr("quickWins"),
+      videoIdeas: objArr("videoIdeas", ["title", "angle", "why"]),
+      competitorInsights: objArr("competitorInsights", ["name", "whyItWorks", "lesson", "threat"]),
       standoutName: String(parsed.standoutName || "").trim(),
       standoutReason: String(parsed.standoutReason || "").trim(),
       contentApproach: String(parsed.contentApproach || "").trim(),
@@ -4504,6 +4543,20 @@ if (tipo === "channel_competitor_radar") {
     };
 
     if (!result.standoutName) result.standoutName = "—";
+
+    // v4.4.62: trava de idioma. Se a IA respondeu em inglês, traduz uma vez para o idioma
+    // pedido. Se a tradução falhar, não grava no cache e devolve erro para a extensão repetir.
+    const radarLang = tubexRadarLanguage(body, context);
+    if (radarLang.code !== "en" && tubexRadarLooksEnglish(result)) {
+      console.warn("TubeX Radar: resposta em inglês, traduzindo para", radarLang.code);
+      const translated = await tubexRadarTranslate(result, radarLang);
+      if (translated && !tubexRadarLooksEnglish(translated)) {
+        result = { ...result, ...translated };
+      } else {
+        return res.status(200).json({ success:false, error:"competitor_radar_wrong_language" });
+      }
+    }
+    result.language = radarLang.code;
     global.__tubexCache.set(cacheKey, { text: result, timestamp: Date.now() });
     return res.status(200).json({ success: true, ...result });
   } catch (err) {
@@ -4881,6 +4934,13 @@ async function tubexAiCascade(opts) {
     });
   }
 
+  // AI_TITLE_OPENAI_MODEL: títulos direto na OpenAI (modelo melhor), sem provedores grátis.
+  if (opts.openAiOnly) {
+    const paid = attempts.filter((a) => a.provider === "openai");
+    attempts.length = 0;
+    attempts.push(...paid);
+  }
+
   let lastFailure = null;
   for (const attempt of attempts) {
     const exKey = `${attempt.provider}:${attempt.model}`;
@@ -4979,4 +5039,210 @@ PADRÃO DE QUALIDADE (obrigatório)
 - Hashtags em português, específicas do assunto (no máximo duas).`;
   }
   return "";
+}
+
+// ---------- criador de títulos em 2 etapas (só com a cascata ligada) ----------
+// Etapa 1: 12 candidatos com padrões de título de alto clique, cada um com nota própria.
+// Etapa 2: "editor-chefe" escolhe e reescreve os melhores com um checklist rígido.
+// Se a etapa 2 falhar, usa os melhores da etapa 1; se a 1 falhar, devolve null
+// e o chamador segue o caminho de 1 chamada.
+// AI_TITLE_OPENAI_MODEL (opcional, ex.: gpt-4.1): manda só os títulos direto para a OpenAI.
+const TUBEX_TITLE_PATTERNS = `PADRÕES QUE FUNCIONAM NO YOUTUBE BRASIL (use como estrutura, nunca copie os exemplos; os exemplos são de outros nichos de propósito)
+1. Inversão de crença: diz que o que todos acham está errado. Ex.: "Lavar o Arroz Está ESTRAGANDO Seu Almoço"
+2. Novidade/mudança: algo mudou e quem não souber fica para trás. Ex.: "O NOVO Jeito de Treinar Que Está Substituindo a Academia"
+3. Erro que dói: o público comete um erro sem saber. Ex.: "Você Está Perdendo Dinheiro Toda Vez Que Usa o Pix Assim"
+4. Lacuna de curiosidade específica: mostra metade da informação. Ex.: "O Detalhe de 3 Segundos Que Faz Uma Receita Viralizar"
+5. Atalho/método com nome: um método concreto com promessa clara. Ex.: "O Método 2-2-2 Que Me Fez Dormir em 10 Minutos"
+6. Confronto/contraste: pequeno contra grande, antes contra depois. Ex.: "Celular de R$ 900 HUMILHOU o Topo de Linha"
+7. Segredo revelado pelo mecanismo, sem dizer "segredo": nomeia o mecanismo escondido. Ex.: "O Supermercado Esconde o Preço Real Nessa Etiqueta"
+8. Pergunta que incomoda: pergunta que o público já se fez. Ex.: "Por Que Seu Pão Caseiro Nunca Cresce?"
+
+REGRAS DE ESTILO
+- No idioma do título atual (normalmente português do Brasil), falado e direto. 35 a 65 caracteres.
+- Adapte o tom ao nicho e ao público DESTE vídeo (infantil, tutorial, notícia, games, finanças, culinária, vlog, música etc. pedem títulos diferentes). MAIÚSCULAS, números e emoção só quando combinam com esse nicho.
+- Promessa forte mas honesta: só use números, resultados, nomes ou fatos que estejam nos dados.
+- Proibido: "Guia", "Passo a Passo", "Descubra", "Revela", "O Segredo", "Tudo Sobre", "Dicas", "Aprenda", "Saiba", "Veja", "Incrível", "Você Precisa Saber", dois-pontos, títulos que parecem resumo ou manual, nome de ferramenta ou plataforma que não seja o assunto.
+- "Como ..." só em foco de busca e quando trouxer um resultado específico (ex.: "Como Tirar Mancha de Café em 2 Minutos"), nunca genérico.`;
+
+function tubexTitleJsonList(text, key) {
+  try {
+    const parsed = JSON.parse(String(text || ""));
+    const list = Array.isArray(parsed?.[key]) ? parsed[key] : [];
+    return list;
+  } catch { return []; }
+}
+
+function tubexCleanTitle(value) {
+  return String(value || "")
+    .replace(/^[\s\-–•*\d.)"“”']+/, "")
+    .replace(/["“”]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function tubexTitlePipeline(opts) {
+  const count = Math.max(1, Math.min(4, Number(opts.count) || 4));
+  const original = String(opts.title || "").slice(0, 300);
+  const description = String(opts.description || "").slice(0, 1800);
+  const tags = (Array.isArray(opts.tags) ? opts.tags : []).slice(0, 25).join(", ");
+  const recommendation = Boolean(opts.recommendationMode);
+  const openAiOnly = String(process.env.AI_TITLE_OPENAI_MODEL || "").trim();
+  const common = {
+    // Tokens contados para caber no limite grátis do Groq (8K/min) com as 2 etapas.
+    useJson: true, sensitive: false, temperature: 0.9, maxTokens: 900,
+    reasoningEffort: "medium", extraTokens: 1600,
+    openAiModel: openAiOnly || opts.openAiModel || "gpt-4o-mini", openAiMaxTokens: 1400,
+    openAiOnly: Boolean(openAiOnly)
+  };
+  const focus = recommendation
+    ? "RECOMENDAÇÃO (Início e Vídeos sugeridos): o título compete com 20 vídeos na tela de quem NÃO está procurando nada. Priorize emoção, curiosidade e tensão. A palavra-chave pode ficar no meio ou nem aparecer igual."
+    : "SEO / BUSCA: a pessoa digitou algo. A palavra-chave principal do título original precisa aparecer de forma natural (de preferência no começo), mas o título ainda tem que dar vontade de clicar mais que os concorrentes da busca.";
+  const data = `TÍTULO ATUAL DO VÍDEO (ponto de partida; as opções precisam ser mais fortes que ele):
+${original}
+
+DESCRIÇÃO DO VÍDEO (fonte dos fatos concretos):
+${description || "Não fornecida."}
+
+TAGS:
+${tags || "Não fornecidas."}
+
+FOCO: ${focus}`;
+
+  const step1 = await tubexAiCascade({
+    ...common,
+    tag: "titles_step1",
+    messages: [
+      { role: "system", content: "Você é o melhor criador de títulos do YouTube e domina o que gera clique em qualquer nicho. Seus títulos têm CTR muito acima da média porque criam emoção e curiosidade sem mentir, no tom certo para o público de cada vídeo. Responda só JSON válido." },
+      { role: "user", content: `${data}
+
+${TUBEX_TITLE_PATTERNS}
+
+TAREFA
+1. Identifique em silêncio: o nicho e o público deste vídeo, que tipo de título performa nesse nicho no YouTube, a transformação ou experiência que o vídeo entrega, o fato mais surpreendente da descrição, o desejo ou a dor do público e o gancho do título atual.
+2. Escreva 12 títulos candidatos usando pelo menos 6 padrões diferentes da lista. Cada um deve conter um fato concreto do vídeo.
+3. Dê a cada um uma nota de clique honesta de 0 a 10 (10 = eu clicaria na hora no meio de 20 vídeos). Seja duro: título que parece resumo leva no máximo 4.
+
+Responda só: {"candidatos":[{"titulo":"...","padrao":1,"nota":0}]}` }
+    ]
+  });
+  // Todos os provedores falharam: não adianta tentar de novo com a chamada única.
+  if (!step1) return { allFailed: true };
+  const candidates = tubexTitleJsonList(step1.data?.choices?.[0]?.message?.content, "candidatos")
+    .map((c) => ({ titulo: tubexCleanTitle(c?.titulo), nota: Number(c?.nota) || 0 }))
+    .filter((c) => c.titulo && c.titulo.length <= 100);
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => b.nota - a.nota);
+
+  let finals = [];
+  const step2 = await tubexAiCascade({
+    ...common,
+    tag: "titles_step2",
+    temperature: 0.6,
+    maxTokens: 350,
+    messages: [
+      { role: "system", content: "Você é editor-chefe de títulos do YouTube e conhece o que performa em cada nicho. Seu trabalho é transformar títulos bons em títulos irresistíveis para o público deste vídeo específico. Responda só JSON válido." },
+      { role: "user", content: `${data}
+
+${TUBEX_TITLE_PATTERNS}
+
+CANDIDATOS DO REDATOR:
+${candidates.slice(0, 12).map((c) => `- ${c.titulo}`).join("\n")}
+
+TAREFA
+Escolha os ${count} com mais potencial de clique e REESCREVA cada um para ficar mais forte. Para cada título, confira:
+- Cria emoção ou curiosidade real? Se parece resumo, explicação ou manual, reescreva.
+- Tem um detalhe concreto do vídeo (não só o tema)?
+- Combina com o nicho e o público deste vídeo e é mais forte que o título atual?
+- Cabe em 65 caracteres, sem dois-pontos e sem as palavras proibidas?
+- Os ${count} usam ângulos diferentes entre si?
+Ordene do mais forte para o mais fraco.
+
+Responda só: {"titulos":["..."]}` }
+    ]
+  });
+  if (step2) {
+    finals = tubexTitleJsonList(step2.data?.choices?.[0]?.message?.content, "titulos")
+      .map(tubexCleanTitle).filter((t) => t && t.length <= 100);
+  }
+  if (finals.length < count) {
+    for (const c of candidates) {
+      if (finals.length >= count) break;
+      if (!finals.some((t) => t.toLowerCase() === c.titulo.toLowerCase())) finals.push(c.titulo);
+    }
+  }
+  finals = finals.slice(0, count);
+  const used = step2 || step1;
+  console.info("TubeX AI titles pipeline:", step1.provider, step2 ? step2.provider : "step2_failed", `${finals.length} títulos`);
+  return {
+    data: { ...(used.data || {}), choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: finals.join("\n") } }] },
+    provider: used.provider,
+    model: used.model
+  };
+}
+
+
+// ======================================================
+// 🌐 v4.4.62 — RADAR DE CONCORRENTES: IDIOMA TRAVADO
+// ======================================================
+// Funções declaradas (hoisting): podem ser usadas dentro do handler acima.
+function tubexRadarLanguage(body, context) {
+  const raw = String(body?.language || context?.language || "pt-BR").trim().toLowerCase();
+  if (raw === "en" || raw.startsWith("en-")) return { code: "en", name: "inglês" };
+  if (raw === "es" || raw.startsWith("es-")) return { code: "es", name: "espanhol" };
+  if (raw === "pt-pt") return { code: "pt-PT", name: "português de Portugal" };
+  return { code: "pt-BR", name: "português do Brasil" };
+}
+
+function tubexRadarCollectText(result) {
+  const out = [];
+  const walk = (v) => {
+    if (typeof v === "string") out.push(v);
+    else if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === "object") Object.entries(v).forEach(([k, x]) => { if (k !== "name" && k !== "standoutName" && k !== "threat") walk(x); });
+  };
+  walk(result);
+  return out.join(" ");
+}
+
+function tubexRadarLooksEnglish(result) {
+  const words = tubexRadarCollectText(result).toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").match(/[a-z]+/g) || [];
+  if (words.length < 25) return false;
+  const en = new Set(["the","and","with","your","their","this","that","these","those","is","are","was","were","be","have","has","for","from","into","which","while","more","most","than","they","them","it","its","to","of","on","in","by","an","as","should","could","will","can","videos","channel","content","audience","growth","focus","create","use","using","leverage","consider","strong","weak","without","also","such","each","about"]);
+  const pt = new Set(["de","da","do","das","dos","que","com","para","por","seu","sua","seus","suas","os","as","um","uma","em","no","na","nos","nas","mais","como","nao","sao","ao","aos","pelo","pela","voce","canal","conteudo","videos","publico","crescimento","use","crie","enquanto","tambem","isso","esse","essa","cada","sobre","sem"]);
+  let e = 0, p = 0;
+  for (const w of words) { if (en.has(w) && !pt.has(w)) e++; else if (pt.has(w) && !en.has(w)) p++; }
+  return e >= 8 && e > p * 1.2;
+}
+
+async function tubexRadarTranslate(result, lang) {
+  const payload = JSON.stringify(result);
+  const messages = [
+    { role: "system", content: `Você é um tradutor profissional. Traduza para ${lang.name} todos os VALORES de texto do JSON recebido. Mantenha as chaves, a estrutura, os nomes de canais e os títulos de vídeos citados entre aspas exatamente como estão. Responda exclusivamente com o JSON traduzido, sem markdown.` },
+    { role: "user", content: payload }
+  ];
+  const env = (k) => String(process.env[k] || "").trim();
+  const tries = [];
+  if (env("GROQ_API_KEY")) tries.push({ url: "https://api.groq.com/openai/v1/chat/completions", key: env("GROQ_API_KEY"),
+    body: { model: "openai/gpt-oss-120b", messages, temperature: 0.2, max_completion_tokens: 6000, reasoning_effort: "low", include_reasoning: false, response_format: { type: "json_object" } } });
+  if (env("OPENAI_API_KEY")) tries.push({ url: "https://api.openai.com/v1/chat/completions", key: env("OPENAI_API_KEY"),
+    body: { model: "gpt-4.1-mini", messages, temperature: 0.2, max_tokens: 4000, response_format: { type: "json_object" } } });
+  for (const t of tries) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 30000);
+      const r = await fetch(t.url, { method: "POST", signal: ctrl.signal,
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${t.key}` }, body: JSON.stringify(t.body) });
+      clearTimeout(timer);
+      if (!r.ok) continue;
+      const d = await r.json();
+      let txt = String(d?.choices?.[0]?.message?.content || "").trim();
+      const a = txt.indexOf("{"), b = txt.lastIndexOf("}");
+      if (a < 0 || b <= a) continue;
+      const parsed = JSON.parse(txt.slice(a, b + 1));
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch (e) {
+      console.warn("TubeX Radar: tradução falhou", String(e?.message || e).slice(0, 120));
+    }
+  }
+  return null;
 }

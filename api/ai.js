@@ -117,13 +117,20 @@ const userId = body?.userId || "guest";
 const channelId = body?.channelId || "no_channel";
 const tipo = body?.tipo || "";
 const youtube = body?.youtube || {};
-const title = body?.title || "";
+// v4.4.65: a extensão manda o título do roteiro em scriptTitle/youtube.title (nunca em
+// body.title). Sem isto o roteiro saía para um título vazio e a chave de cache
+// "script||||" era a mesma para todo mundo (o mesmo roteiro voltava para qualquer título).
+const title = String(body?.title || body?.scriptTitle || body?.youtube?.title || "").slice(0, 200);
 const goal = body?.goal || "";
 const duration = body?.duration || "";
 const style = body?.style || "";
 // 🔑 chave real de rate limit
 const userKey = userId !== "guest" ? userId : ip;
 // Cascata de IAs (2026-12-03): desligada por padrão; ver tubexAiCascade no fim do arquivo.
+// v4.4.65: Creator Workspace tem rota própria (cw_*), com prompts e JSON próprios.
+if (/^cw_/.test(String(tipo))) {
+  return tubexCreatorWorkspaceRoute(res, body, userKey);
+}
 const tubexCascadeOn = await tubexAiCascadeEnabled();
 
 // ======================================================
@@ -3317,9 +3324,11 @@ tipo === "tituloSEO" || tipo === "tituloSEO_panel"
 
 ? [
 
-    "script",
+    "script_v2",
 
-    normalizedScript
+    normalizedScript,
+
+    body?.forceFresh ? String(body?.generationId || Date.now()) : ""
 
 ].join("|")
 
@@ -4202,9 +4211,9 @@ if (!tubexCascadeOn) console.log(text);
         }
 
         cleanScript = cleanScript
-            .replace(/^```json\\s*/i, "")
-            .replace(/^```\\s*/i, "")
-            .replace(/\\s*```$/i, "")
+            .replace(/^```json\s*/i, "")
+            .replace(/^```\s*/i, "")
+            .replace(/\s*```$/i, "")
             .trim();
 
         const parsed = JSON.parse(cleanScript);
@@ -5245,4 +5254,366 @@ async function tubexRadarTranslate(result, lang) {
     }
   }
   return null;
+}
+
+
+// ======================================================
+// ✦ v4.4.65 — CREATOR WORKSPACE (tipos cw_*)
+// ======================================================
+// Rota própria do Creator Workspace da extensão. Cada tipo tem prompt e formato
+// JSON próprios e passa pela cascata (Groq → Cerebras → OpenRouter → OpenAI).
+// Os tokens são dimensionados para o limite grátis do Groq (8K/min) não cortar
+// a resposta no meio. Resposta sempre { success, cw:2, tipo, data }.
+// Funções declaradas (hoisting): usadas no começo do handler.
+const CW_TIPOS = new Set(["cw_ideas", "cw_titles", "cw_script", "cw_description", "cw_seo_review"]);
+
+function cwLine(value, max) {
+  return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+function cwBlock(value, max) {
+  return String(value ?? "").replace(/\r/g, "").replace(/\n{3,}/g, "\n\n").trim().slice(0, max);
+}
+
+function cwList(value, maxItems, maxLen) {
+  return (Array.isArray(value) ? value : [])
+    .map((v) => cwLine(v, maxLen)).filter(Boolean).slice(0, maxItems);
+}
+
+function cwParseJson(content) {
+  const clean = tubexAiCleanJson(content);
+  if (!clean) return null;
+  try { return JSON.parse(clean); } catch { return null; }
+}
+
+function cwChannelBlock(p) {
+  const ch = p.channel && typeof p.channel === "object" ? p.channel : {};
+  const titles = cwList(ch.recentTitles, 12, 120);
+  if (!ch.title && !titles.length) return "";
+  return `CANAL DO CRIADOR (só para calibrar tom e nível do público; nunca troque o tema por causa disto)
+Nome: ${cwLine(ch.title, 80) || "não informado"}
+${ch.subscribers ? `Inscritos: ${Number(ch.subscribers) || 0}\n` : ""}${titles.length ? `Títulos recentes:\n${titles.map((t) => `- ${t}`).join("\n")}` : ""}`;
+}
+
+const CW_STYLE_RULES = `ESCRITA
+- Português do Brasil natural, como um criador brasileiro forte fala. Nada de tradução literal do inglês.
+- Não invente estatísticas, preços, nomes, datas, estudos ou casos reais. Se um número concreto ajudaria, escreva [inserir dado real].
+- Nada de markdown, emojis em excesso ou explicações fora do JSON.`;
+
+const CW_TITLE_STRATEGIES = {
+  equilibrado: "EQUILIBRADO: metade dos títulos com foco em busca (palavra-chave natural no começo) e metade com foco em recomendação (emoção e curiosidade).",
+  seo: "BUSCA / SEO: a pessoa digitou algo no YouTube. A palavra-chave principal aparece de forma natural, de preferência no começo, e o título promete um resultado específico melhor que os concorrentes da busca.",
+  curiosidade: "CURIOSIDADE: lacuna específica. Mostre metade da informação (o mecanismo, o detalhe, o erro) sem entregar a resposta. Nunca vago tipo 'você não vai acreditar'.",
+  emocao: "EMOÇÃO: dor, desejo, medo, alívio, orgulho ou indignação do público deste tema, sem mentir e sem sensacionalismo barato.",
+  lista: "LISTA / NÚMERO: número concreto e promessa clara (ex.: 5 erros, 3 sinais, 7 dias). O número precisa fazer sentido para o vídeo.",
+  contraste: "CONTRASTE: erro comum x jeito certo, antes x depois, barato x caro, iniciante x profissional, mito x verdade."
+};
+
+const CW_SCRIPT_STYLES = {
+  tutorial: "Tutorial prático: passo a passo claro, cada passo com o porquê e o erro mais comum.",
+  storytelling: "Storytelling: conduza por uma história ou caso (sem inventar fatos reais), com tensão, virada e lição aplicada ao tema.",
+  lista: "Lista: itens numerados, do bom para o melhor, guardando o mais forte para o final.",
+  analise: "Análise / opinião: tese clara no começo, argumentos com exemplos, contraponto honesto e conclusão firme.",
+  review: "Review / comparação: critérios claros, prós e contras, para quem vale e para quem não vale.",
+  noticia: "Notícia / explicação: o que aconteceu, por que importa, o que muda para quem assiste."
+};
+
+function cwScriptWords(p) {
+  if (p.format === "shorts") return 140;
+  const minutes = Math.max(1, Math.min(20, Number(p.minutes) || 8));
+  return Math.max(350, Math.min(1700, Math.round(minutes * 140)));
+}
+
+function cwBuildRequest(tipo, p) {
+  const channel = cwChannelBlock(p);
+  const isShorts = p.format === "shorts";
+  const audience = cwLine(p.audience, 160);
+  const topic = cwLine(p.topic || p.keyword || p.title, 200);
+
+  if (tipo === "cw_ideas") {
+    const avoid = cwList(p.avoid, 12, 120);
+    return {
+      maxTokens: 1700, temperature: 0.85, reasoningEffort: "medium", extraTokens: 1500, openAiModel: "gpt-4.1-mini",
+      system: "Você é diretor de conteúdo de canais grandes do YouTube Brasil. Gera pautas que viram vídeos com muitas visualizações: ângulos novos, gancho forte e promessa honesta. Responde só JSON válido.",
+      user: `TEMA OBRIGATÓRIO (todas as ideias são sobre ele, sem mudar de nicho): ${topic}
+FORMATO: ${isShorts ? "Shorts (até 60 segundos)" : "vídeo longo"}
+${audience ? `PÚBLICO: ${audience}\n` : ""}${cwLine(p.goal, 160) ? `OBJETIVO DO CRIADOR: ${cwLine(p.goal, 160)}\n` : ""}${avoid.length ? `NÃO REPITA estas ideias já geradas:\n${avoid.map((t) => `- ${t}`).join("\n")}\n` : ""}
+${channel}
+
+TAREFA
+Pense em silêncio em 12 pautas e entregue as 6 mais fortes, cada uma com um ângulo diferente: erro comum, mito x verdade, método com nome, comparação, história/caso, novidade, pergunta que o público já fez, desafio/teste.
+Para cada ideia:
+- "titulo": título final pronto para publicar, 40 a 65 caracteres (Shorts: até 50), sem dois-pontos, sem "Guia", "Descubra", "Dicas", "Tudo sobre", "Aprenda".
+- "angulo": o ângulo em poucas palavras.
+- "gancho": a primeira frase falada do vídeo, que prende nos 3 primeiros segundos.
+- "porque": por que essa pauta tem potencial (desejo/dor do público, busca, novidade), em 1 frase.
+- "busca": termo que alguém digitaria no YouTube para achar esse vídeo.
+- "dificuldade": "fácil", "média" ou "difícil" de produzir.
+
+${CW_STYLE_RULES}
+
+Responda só: {"ideias":[{"titulo":"","angulo":"","gancho":"","porque":"","busca":"","dificuldade":""}]}`
+    };
+  }
+
+  if (tipo === "cw_titles") {
+    const strategy = CW_TITLE_STRATEGIES[p.strategy] || CW_TITLE_STRATEGIES.equilibrado;
+    const avoid = cwList(p.avoid, 16, 120);
+    const keyword = cwLine(p.keyword, 100);
+    const current = cwLine(p.currentTitle, 120);
+    const details = cwBlock(p.details, 900);
+    return {
+      maxTokens: 1800, temperature: 0.9, reasoningEffort: "medium", extraTokens: 1600,
+      openAiModel: String(process.env.AI_TITLE_OPENAI_MODEL || "").trim() || "gpt-4.1-mini",
+      openAiOnly: Boolean(String(process.env.AI_TITLE_OPENAI_MODEL || "").trim()),
+      system: "Você é o melhor redator de títulos do YouTube Brasil. Seus títulos têm CTR muito acima da média porque criam emoção e curiosidade sem mentir, no tom certo para o público de cada vídeo. Responde só JSON válido.",
+      user: `ASSUNTO DO VÍDEO (fonte da verdade; não mude de tema): ${topic}
+${keyword ? `PALAVRA-CHAVE PRINCIPAL: ${keyword}\n` : ""}${current ? `TÍTULO ATUAL (as opções precisam ser mais fortes que ele): ${current}\n` : ""}${details ? `O QUE O VÍDEO MOSTRA (fatos concretos para usar):\n${details}\n` : ""}FORMATO: ${isShorts ? "Shorts: até 50 caracteres, direto, uma ideia só" : "vídeo longo: 40 a 65 caracteres (o celular corta perto de 60)"}
+${audience ? `PÚBLICO: ${audience}\n` : ""}ESTRATÉGIA: ${strategy}
+${avoid.length ? `NÃO REPITA nem reescreva levemente estes títulos já gerados:\n${avoid.map((t) => `- ${t}`).join("\n")}\n` : ""}
+${channel}
+
+${TUBEX_TITLE_PATTERNS}
+
+TAREFA
+1. Em silêncio, identifique o público, a dor ou desejo dele, a transformação que o vídeo entrega e o detalhe mais concreto do assunto.
+2. Escreva 14 títulos usando pelo menos 6 padrões diferentes da lista, todos dentro da estratégia pedida.
+3. Dê a cada um uma nota honesta de clique de 0 a 10 ("eu clicaria na hora no meio de 20 vídeos?"). Título que parece resumo, manual ou aula leva no máximo 4.
+4. Para cada um, diga em até 12 palavras por que funciona.
+
+Responda só: {"titulos":[{"titulo":"","padrao":"","porque":"","nota":0}]}`
+    };
+  }
+
+  if (tipo === "cw_script") {
+    const title = cwLine(p.title, 160);
+    const words = cwScriptWords(p);
+    const style = CW_SCRIPT_STYLES[p.style] || CW_SCRIPT_STYLES.tutorial;
+    const tone = cwLine(p.tone, 60) || "próximo e confiante";
+    const must = cwBlock(p.notes, 1200);
+    const cta = cwLine(p.cta, 160) || "se inscrever e assistir ao próximo vídeo do canal";
+    const blocks = isShorts ? "4 blocos curtos (gancho, desenvolvimento, virada, final com loop)" : words <= 600 ? "5 blocos" : words <= 1100 ? "6 a 7 blocos" : "7 a 9 blocos";
+    return {
+      // ~1,6 token por palavra em português + campos do JSON. Cabe no limite do Groq.
+      maxTokens: Math.min(4600, Math.round(words * 1.9) + 1100), temperature: 0.75,
+      reasoningEffort: "low", extraTokens: 1200, openAiModel: "gpt-4.1",
+      system: "Você é roteirista-chefe de canais grandes do YouTube Brasil. Escreve roteiros falados que prendem do primeiro ao último segundo e cumprem exatamente a promessa do título. Responde só JSON válido.",
+      user: `TÍTULO EXATO DO VÍDEO: ${title}
+${cwLine(p.keyword, 100) ? `PALAVRA-CHAVE: ${cwLine(p.keyword, 100)}\n` : ""}FORMATO: ${isShorts ? "Shorts vertical, até 60 segundos" : `vídeo longo de cerca de ${Math.round(words / 140)} minutos`}
+TAMANHO DA FALA: cerca de ${words} palavras no total (somando todos os campos "fala"). Não passe de ${Math.round(words * 1.15)}.
+ESTILO: ${style}
+TOM: ${tone}
+${audience ? `PÚBLICO: ${audience}\n` : ""}CTA DESEJADO: ${cta}
+${must ? `PONTOS QUE O CRIADOR QUER NO VÍDEO (obrigatório usar):\n${must}\n` : ""}
+${channel}
+
+REGRAS DO ROTEIRO
+- Fidelidade total: cada bloco ajuda a cumprir a promessa do título. Se o título tem vários conceitos, todos aparecem de forma equilibrada.
+- Abertura: começa direto no gancho (nada de "fala, galera", "neste vídeo", "antes de começar se inscreva"). Nos primeiros 15 segundos diga o assunto com as palavras do título, a promessa e por que ficar até o fim.
+- Retenção: termine cada bloco abrindo o próximo (loop aberto), use exemplos concretos, troque o ritmo a cada 40-60 segundos, entregue pequenas recompensas ao longo do vídeo.
+- CTA de inscrição só depois de entregar valor (meio ou final), em uma frase natural ligada ao assunto.
+- "fala" é exatamente o texto que o criador vai ler: frases curtas, voz falada, sem rubricas e sem colchetes (exceto [inserir dado real]).
+- "cena" é a orientação de gravação/edição do bloco (B-roll, tela, texto na tela, corte) em 1 frase.
+- "tempo" é a marcação aproximada (ex.: "0:00-0:20"), coerente com o tamanho da fala (cerca de 140 palavras por minuto).
+- Monte ${blocks}. O primeiro bloco se chama "Gancho".
+
+${CW_STYLE_RULES}
+
+Também entregue:
+- "ganchos": 3 versões diferentes da primeira frase (curiosidade, problema, resultado), cada uma com até 25 palavras.
+- "capitulos": capítulos para a descrição (só para vídeo longo), começando em "0:00".
+- "thumbnail": ideia de thumbnail coerente com o título (imagem + texto de até 4 palavras).
+- "comentarioFixado": comentário fixado que puxa conversa sobre o tema.
+
+Responda só: {"promessa":"","ganchos":[{"tipo":"","texto":""}],"blocos":[{"nome":"","tempo":"","fala":"","cena":""}],"cta":"","capitulos":[{"tempo":"","titulo":""}],"thumbnail":"","comentarioFixado":""}`
+    };
+  }
+
+  if (tipo === "cw_description") {
+    const title = cwLine(p.title, 160);
+    const keyword = cwLine(p.keyword, 100);
+    const script = cwBlock(p.script, 3500);
+    return {
+      maxTokens: 1400, temperature: 0.6, reasoningEffort: "medium", extraTokens: 1400, openAiModel: "gpt-4.1-mini",
+      system: "Você é especialista em SEO do YouTube Brasil e escreve descrições que ajudam o vídeo a ser encontrado e convencem a pessoa a assistir. Responde só JSON válido.",
+      user: `TÍTULO: ${title}
+${keyword ? `PALAVRA-CHAVE PRINCIPAL: ${keyword}\n` : ""}${script ? `ROTEIRO / CONTEÚDO DO VÍDEO (fonte dos fatos):\n${script}\n` : `NOTAS DO CRIADOR:\n${cwBlock(p.notes, 1200) || "Não fornecidas."}\n`}
+${channel}
+
+TAREFA
+- "descricao": 500 a 1100 caracteres, 2 a 4 parágrafos curtos. As 2 primeiras linhas (o que aparece antes do "mostrar mais") dizem o assunto com a palavra-chave de forma natural e dão um motivo para assistir. Depois, o que a pessoa vai aprender/ver, com termos relacionados à busca. Termine com um convite curto ligado ao tema. Não coloque capítulos, links nem hashtags aqui. Não invente nada que não esteja no título ou no conteúdo.
+- "hashtags": 3 hashtags específicas do tema (sem genéricas como #youtube #viral).
+- "tags": 12 a 18 tags de busca, da mais específica para a mais ampla, sem repetir a mesma ideia.
+
+${CW_STYLE_RULES}
+
+Responda só: {"descricao":"","hashtags":[],"tags":[]}`
+    };
+  }
+
+  if (tipo === "cw_seo_review") {
+    return {
+      maxTokens: 1400, temperature: 0.35, reasoningEffort: "medium", extraTokens: 1400, openAiModel: "gpt-4.1-mini",
+      system: "Você é consultor de SEO e embalagem (título, thumbnail, descrição) do YouTube. Faz revisões diretas e acionáveis, sem enrolação. Responde só JSON válido.",
+      user: `REVISE A EMBALAGEM DESTE VÍDEO ANTES DA PUBLICAÇÃO.
+TÍTULO: ${cwLine(p.title, 160) || "(vazio)"}
+PALAVRA-CHAVE: ${cwLine(p.keyword, 100) || "(não definida)"}
+DESCRIÇÃO:
+${cwBlock(p.description, 2500) || "(vazia)"}
+INÍCIO DO ROTEIRO:
+${cwBlock(p.script, 1200) || "(sem roteiro)"}
+
+TAREFA
+Avalie 5 áreas: "Título", "Palavra-chave", "Descrição", "Gancho do roteiro", "Coerência título x conteúdo".
+Para cada uma: "status" ("ok", "atencao" ou "problema"), "diagnostico" (1 frase concreta sobre ESTE vídeo) e "acao" (o que fazer, específico, pronto para aplicar).
+Depois sugira "tituloSugerido" (mais forte, 40 a 65 caracteres, mesmo assunto) e "primeiraLinha" (primeira linha ideal da descrição).
+Se algo estiver vazio, o status é "problema" e a ação explica o que escrever.
+
+${CW_STYLE_RULES}
+
+Responda só: {"resumo":"","itens":[{"area":"","status":"","diagnostico":"","acao":""}],"tituloSugerido":"","primeiraLinha":""}`
+    };
+  }
+  return null;
+}
+
+function cwNormalize(tipo, parsed, p) {
+  if (!parsed || typeof parsed !== "object") return null;
+  if (tipo === "cw_ideas") {
+    const ideas = (Array.isArray(parsed.ideias) ? parsed.ideias : []).map((i) => ({
+      title: tubexCleanTitle(cwLine(i?.titulo, 120)),
+      angle: cwLine(i?.angulo, 80), hook: cwLine(i?.gancho, 260), why: cwLine(i?.porque, 220),
+      search: cwLine(i?.busca, 90), difficulty: cwLine(i?.dificuldade, 20)
+    })).filter((i) => i.title.length >= 8).slice(0, 8);
+    return ideas.length ? { ideas } : null;
+  }
+  if (tipo === "cw_titles") {
+    const seen = new Set();
+    const titles = (Array.isArray(parsed.titulos) ? parsed.titulos : []).map((t) => ({
+      title: tubexCleanTitle(cwLine(typeof t === "string" ? t : t?.titulo, 120)),
+      pattern: cwLine(t?.padrao, 60), why: cwLine(t?.porque, 160),
+      rating: Math.max(0, Math.min(10, Number(t?.nota) || 0))
+    })).filter((t) => {
+      const key = t.title.toLowerCase();
+      if (t.title.length < 12 || t.title.length > 100 || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).sort((a, b) => b.rating - a.rating).slice(0, 8);
+    return titles.length >= 3 ? { titles } : null;
+  }
+  if (tipo === "cw_script") {
+    const blocks = (Array.isArray(parsed.blocos) ? parsed.blocos : []).map((b) => ({
+      name: cwLine(b?.nome, 60), time: cwLine(b?.tempo, 24), text: cwBlock(b?.fala, 6000), scene: cwLine(b?.cena, 260)
+    })).filter((b) => b.text.length >= 20);
+    if (blocks.length < 2) return null;
+    return {
+      promise: cwLine(parsed.promessa, 240),
+      hooks: (Array.isArray(parsed.ganchos) ? parsed.ganchos : []).map((h) => ({
+        type: cwLine(h?.tipo, 40), text: cwLine(typeof h === "string" ? h : h?.texto, 300)
+      })).filter((h) => h.text).slice(0, 3),
+      blocks,
+      cta: cwBlock(parsed.cta, 600),
+      chapters: p.format === "shorts" ? [] : (Array.isArray(parsed.capitulos) ? parsed.capitulos : []).map((c) => ({
+        time: cwLine(c?.tempo, 10), title: cwLine(c?.titulo, 80)
+      })).filter((c) => c.time && c.title).slice(0, 15),
+      thumbnail: cwLine(parsed.thumbnail, 300),
+      pinnedComment: cwLine(parsed.comentarioFixado, 400)
+    };
+  }
+  if (tipo === "cw_description") {
+    const description = cwBlock(parsed.descricao, 3000);
+    if (description.length < 120) return null;
+    return {
+      description,
+      hashtags: cwList(parsed.hashtags, 5, 40).map((h) => (h.startsWith("#") ? h : `#${h}`).replace(/\s+/g, "")),
+      tags: cwList(parsed.tags, 20, 60)
+    };
+  }
+  if (tipo === "cw_seo_review") {
+    const items = (Array.isArray(parsed.itens) ? parsed.itens : []).map((i) => ({
+      area: cwLine(i?.area, 50),
+      status: ["ok", "atencao", "problema"].includes(String(i?.status || "").toLowerCase()) ? String(i.status).toLowerCase() : "atencao",
+      diagnosis: cwLine(i?.diagnostico, 300), action: cwLine(i?.acao, 400)
+    })).filter((i) => i.area && (i.diagnosis || i.action)).slice(0, 8);
+    if (!items.length) return null;
+    return {
+      summary: cwLine(parsed.resumo, 300), items,
+      suggestedTitle: tubexCleanTitle(cwLine(parsed.tituloSugerido, 120)),
+      firstLine: cwLine(parsed.primeiraLinha, 300)
+    };
+  }
+  return null;
+}
+
+async function tubexCreatorWorkspaceRoute(res, body, userKey) {
+  const tipo = String(body?.tipo || "");
+  if (!CW_TIPOS.has(tipo)) {
+    return res.status(400).json({ success: false, cw: 2, error: "cw_unknown_type", text: "" });
+  }
+  const p = body?.cw && typeof body.cw === "object" ? body.cw : {};
+  if (tipo === "cw_script" && !cwLine(p.title, 160)) {
+    return res.status(400).json({ success: false, cw: 2, error: "cw_missing_title", text: "" });
+  }
+  if ((tipo === "cw_ideas" || tipo === "cw_titles") && !cwLine(p.topic || p.keyword, 200)) {
+    return res.status(400).json({ success: false, cw: 2, error: "cw_missing_topic", text: "" });
+  }
+  if (tipo === "cw_description" && !cwLine(p.title, 160)) {
+    return res.status(400).json({ success: false, cw: 2, error: "cw_missing_title", text: "" });
+  }
+
+  // Limite de rajada por usuário (o limite diário por plano fica na extensão).
+  global.__cwRate = global.__cwRate || {};
+  const now = Date.now();
+  const hits = (global.__cwRate[userKey] || []).filter((t) => now - t < 60000);
+  if (hits.length >= 10) {
+    return res.status(429).json({ success: false, cw: 2, error: "rate_limit", text: "" });
+  }
+  hits.push(now);
+  global.__cwRate[userKey] = hits;
+
+  const spec = cwBuildRequest(tipo, p);
+  if (!spec) return res.status(400).json({ success: false, cw: 2, error: "cw_unknown_type", text: "" });
+  const hasChannelData = Boolean(p.channel && (p.channel.title || (Array.isArray(p.channel.recentTitles) && p.channel.recentTitles.length)));
+
+  const run = async () => {
+    const result = await tubexAiCascade({
+      messages: [{ role: "system", content: spec.system }, { role: "user", content: spec.user }],
+      temperature: spec.temperature,
+      maxTokens: spec.maxTokens,
+      useJson: true,
+      sensitive: hasChannelData,
+      reasoningEffort: spec.reasoningEffort,
+      extraTokens: spec.extraTokens,
+      openAiModel: spec.openAiModel,
+      openAiMaxTokens: spec.maxTokens + 600,
+      openAiOnly: Boolean(spec.openAiOnly),
+      tag: tipo
+    });
+    if (!result) return { failed: true };
+    const content = result.data?.choices?.[0]?.message?.content;
+    const finish = String(result.data?.choices?.[0]?.finish_reason || "");
+    const data = cwNormalize(tipo, cwParseJson(content), p);
+    return { data, provider: result.provider, finish };
+  };
+
+  try {
+    let out = await run();
+    if (out.failed) {
+      return res.status(503).json({ success: false, cw: 2, error: "ai_temporarily_unavailable", text: "" });
+    }
+    // Resposta cortada ou fora do formato: uma nova tentativa antes de desistir.
+    if (!out.data) {
+      console.warn("TubeX CW: resposta inválida, tentando de novo", tipo, out.provider, out.finish);
+      const again = await run();
+      if (!again.failed && again.data) out = again;
+    }
+    if (!out.data) {
+      return res.status(502).json({ success: false, cw: 2, error: "invalid_ai_response", text: "" });
+    }
+    console.info("TubeX CW ok", tipo, out.provider);
+    return res.status(200).json({ success: true, cw: 2, tipo, provider: out.provider, data: out.data });
+  } catch (error) {
+    console.error("TubeX CW error", tipo, String(error?.message || error).slice(0, 200));
+    return res.status(500).json({ success: false, cw: 2, error: "cw_internal_error", text: "" });
+  }
 }

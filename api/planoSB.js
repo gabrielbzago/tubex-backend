@@ -1,6 +1,6 @@
 import Stripe from "stripe";
 import { createClient } from "@supabase/supabase-js";
-import { requireUser, planPayloadFor, issuePrincipalPass, isBrandEmail } from "./_auth.js";
+import { requireUser, planPayloadFor, issuePrincipalPass, isBrandEmail, authRequired } from "./_auth.js";
 import { handleCheckoutStart, handleUpgrade, blockLegacyIfSubscribed } from "./_checkout.js";
 
 // ======================================================
@@ -243,9 +243,20 @@ export default async function handler(req, res){
 
     let email = body?.email;
 
+    // [hotfix 2026-12-05] Durante a transição (TUBEX_REQUIRE_AUTH != "1") NUNCA rebaixar:
+    // se o token é de outro e-mail (canal de marca, outro perfil do Chrome), devolve o
+    // MAIOR plano entre o e-mail pedido (comportamento antigo) e o e-mail do token.
+    let altEmail = null;
     if (auth.user) {
       const asked = String(email || "").toLowerCase().trim();
-      email = asked && auth.user.emails.includes(asked) ? asked : auth.user.planEmail;
+      if (authRequired()) {
+        email = asked && auth.user.emails.includes(asked) ? asked : auth.user.planEmail;
+      } else if (asked && asked !== "guest") {
+        email = asked;
+        if (auth.user.planEmail && auth.user.planEmail !== asked) altEmail = auth.user.planEmail;
+      } else {
+        email = auth.user.planEmail;
+      }
     }
 
     if(!email){
@@ -267,7 +278,18 @@ export default async function handler(req, res){
       auth.user ? `(verificado: ${auth.user.source})` : auth.trusted ? "(servidor)" : "(sem token)"
     );
 
-    const payload = await planPayloadFor(email);
+    let payload = await planPayloadFor(email);
+    if (altEmail) {
+      try {
+        const alt = await planPayloadFor(altEmail);
+        const R = { free: 0, start: 1, member: 2, pro: 3, expert: 4, owner: 5 };
+        const r = (p) => (p && p.success !== false ? (R[String(p.plan || p.plano || "free").toLowerCase()] ?? 0) : -1);
+        if (r(alt) > r(payload)) {
+          console.warn("[planoSB] plano do token maior que o do e-mail pedido (transição)", { pedido: email, token: altEmail });
+          payload = alt;
+        }
+      } catch {}
+    }
 
     // Conta principal (e-mail normal) verificada: devolve o passe que o canal de
     // marca do mesmo navegador usa para herdar este plano.

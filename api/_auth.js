@@ -232,16 +232,30 @@ async function teamPlanFor(email){
 
 export async function planPayloadFor(email) {
   try {
-    const { data, error } = await sb()
+    const { data: rowsRaw, error } = await sb()
       .from("users")
       .select("email, plan, status, affiliate_code, stripe_customer_id")
       .ilike("email", email)
-      .maybeSingle();
-
+      .limit(10);
+    let data = null;
     if (error) {
       console.error("💥 supabase error:", error);
       return { success: false, error: "plan_lookup_failed", fallback: true };
     }
+    // [hotfix 2026-12-05] Antes era maybeSingle(): com 2+ linhas do mesmo e-mail
+    // (ex.: upgrade que deixou a linha antiga) dava erro e o cliente caía em free.
+    // Agora fica a MELHOR linha válida (owner > plano pago ativo > resto).
+    const rows = Array.isArray(rowsRaw) ? rowsRaw : [];
+    const okStatus = (r) => ["active","approved","trialing","past_due"].includes(String(r?.status || "").toLowerCase().trim());
+    const rowPlan = (r) => {
+      let pl = String(r?.plan || "free").toLowerCase().trim();
+      if (pl === "basic" || pl === "starter") pl = "start";
+      if (EXPERT_EQUIVALENT_PLANS.has(pl)) pl = "expert";
+      return pl;
+    };
+    const score = (r) => rowPlan(r) === "owner" ? 100 : (okStatus(r) ? 10 + rank(rowPlan(r)) : 0);
+    for (const r of rows) if (!data || score(r) > score(data)) data = r;
+    if (rows.length > 1) console.warn("[plan] e-mail com linhas duplicadas em users:", email, rows.length);
 
     if (!data) {
       // Planilha só para testes (TUBEX_SHEETS_FALLBACK=1). Ver planoSB.
@@ -297,11 +311,58 @@ async function planOf(email) {
   const hit = planCache.get(e);
   if (hit && Date.now() - hit.at < TOKEN_TTL) return hit.plan;
   const p = await planPayloadFor(e);
-  if (!p || p.success === false) return null;
-  const plan = norm(p.plan || p.plano || "free") || "free";
+  let plan = p && p.success !== false ? norm(p.plan || p.plano || "free") || "free" : null;
+  // [hotfix 2026-12-05] planPayloadFor usa maybeSingle: com linhas duplicadas do mesmo
+  // e-mail em users ele dá erro. Aqui lemos até 5 linhas e ficamos com a melhor.
+  if (plan === null || plan === "free") {
+    const best = await bestRowPlan(e);
+    if (best && (plan === null || rank(best) > rank(plan))) plan = best;
+  }
+  if (plan === null) return null;
   planCache.set(e, { at: Date.now(), plan });
   if (planCache.size > 5000) planCache.delete(planCache.keys().next().value);
   return plan;
+}
+
+const VALID_STATUS = new Set(["active", "approved", "trialing", "past_due"]);
+async function bestRowPlan(email) {
+  try {
+    const { data, error } = await sb().from("users").select("plan,status")
+      .ilike("email", email).limit(5);
+    if (error) return null;
+    let best = "free";
+    for (const r of data || []) {
+      let pl = norm(r?.plan || "free");
+      if (pl === "basic" || pl === "starter") pl = "start";
+      if (pl === "legend" || pl === "corporate") pl = "expert";
+      if (pl !== "owner" && !VALID_STATUS.has(norm(r?.status))) continue;
+      if (rank(pl) > rank(best)) best = pl;
+    }
+    return best;
+  } catch { return null; }
+}
+
+// [hotfix 2026-12-05] E-mails que o SITE vinculou a esta conta (app_metadata.tubex_plan_emails:
+// "assinei com outro e-mail" com código, ou o e-mail principal do canal de marca). Antes, o token
+// Google só olhava o e-mail do login e a pessoa com assinatura em outro e-mail virava FREE.
+const linkedCache = new Map();
+async function linkedEmailsOf(email) {
+  const e = norm(email);
+  if (!e) return [];
+  const hit = linkedCache.get(e);
+  if (hit && Date.now() - hit.at < TOKEN_TTL) return hit.list;
+  let list = [];
+  try {
+    const { data: id, error } = await sb().rpc("tubex_auth_user_id_by_email", { p_email: e });
+    if (!error && id) {
+      const { data } = await sb().auth.admin.getUserById(String(id));
+      const u = data?.user;
+      const raw = u?.app_metadata?.tubex_plan_emails;
+      if (Array.isArray(raw)) list = raw.map(norm).filter(Boolean).slice(0, 5);
+    }
+  } catch {}
+  linkedCache.set(e, { at: Date.now(), list });
+  return list;
 }
 
 // Melhor plano entre os e-mails comprovados da pessoa. null = não deu para saber.
@@ -309,7 +370,7 @@ export async function resolvePlanFor(user) {
   if (!user) return null;
   // Google: só o e-mail do login (ou o principal do canal de marca), decisão de 2026-12-03.
   // Supabase: login + identidades + e-mails vinculados pelo servidor.
-  const emails = user.source === "supabase" ? user.emails : [user.planEmail];
+  const emails = user.source === "supabase" ? [...user.emails] : [user.planEmail, ...(await linkedEmailsOf(user.planEmail))];
   const plans = await Promise.all([...new Set(emails.filter(Boolean))].map(planOf));
   const known = plans.filter((p) => p !== null);
   if (!known.length) return null;
@@ -346,16 +407,41 @@ export async function requireUser(req, res, { route = "?", body = null } = {}) {
   }
 
   const known = await resolvePlanFor(user);
-  // Plano desconhecido (Supabase fora): não promove ninguém; cota não bloqueia (ver consumeQuota).
-  const plan = known || "free";
-  if (body && typeof body === "object") {
-    body.email = user.planEmail;
-    body.userEmail = user.planEmail;
-    body.userId = `u:${user.planEmail}`;
-    body.plan = plan;
-    body.plano = plan;
+
+  // [hotfix 2026-12-05] NUNCA REBAIXAR durante a transição (TUBEX_REQUIRE_AUTH != "1").
+  // O e-mail do token Google pode não ser o da assinatura (canal de marca sem passe,
+  // perfil do Chrome, compra em outro e-mail). Enquanto a trava não estiver ligada,
+  // vale o MAIOR entre o plano do servidor e o plano do e-mail mandado no corpo
+  // (que era o comportamento antigo).
+  let plan = known || "free";
+  let planEmail = user.planEmail;
+  let claimedWon = false;
+  if (!authRequired() && body && typeof body === "object") {
+    const claimed = norm(body.email || body.userEmail || "");
+    if (claimed && claimed !== "guest" && claimed !== user.planEmail) {
+      const claimedPlan = await planOf(claimed);
+      if (claimedPlan && rank(claimedPlan) > rank(plan)) {
+        console.warn("[auth] plano do corpo maior que o do token (transição, mantido)", { route, token: user.planEmail, corpo: claimed, server: known, claimedPlan });
+        plan = claimedPlan;
+        planEmail = claimed;
+        claimedWon = true;
+      }
+    }
   }
-  return { ok: true, user, plan, planKnown: known !== null };
+
+  if (body && typeof body === "object") {
+    if (known === null && !claimedWon && !authRequired()) {
+      // Não deu para saber o plano: mantém o que veio (comportamento antigo), sem rebaixar.
+    } else {
+      body.email = planEmail;
+      body.userEmail = planEmail;
+      body.userId = `u:${planEmail}`;
+      body.plan = plan;
+      body.plano = plan;
+    }
+  }
+  // Cota: só com plano confirmado pelo servidor e conta pelo e-mail do plano.
+  return { ok: true, user: { ...user, quotaEmail: planEmail }, plan, planKnown: known !== null || claimedWon };
 }
 
 // ======================================================
@@ -388,16 +474,23 @@ export async function consumeQuota(auth, feature) {
   if (!auth?.user) return { allowed: true, skipped: true };
   if (!auth.planKnown) return { allowed: true, skipped: true };
   const limit = quotaLimit(feature, auth.plan);
-  if (limit <= 0) return { allowed: false, used: 0, limit };
+  // [hotfix 2026-12-05] Na transição a cota só CONTA e LOGA; bloqueia só com
+  // TUBEX_REQUIRE_AUTH=1 ou TUBEX_QUOTA_ENFORCE=1.
+  const enforce = authRequired() || String(process.env.TUBEX_QUOTA_ENFORCE || "").trim() === "1";
+  if (limit <= 0) return enforce ? { allowed: false, used: 0, limit } : { allowed: true, skipped: true };
   try {
     const { data, error } = await sb().rpc("consume_tubex_usage", {
-      p_email: auth.user.planEmail, p_feature: feature, p_limit: limit,
+      p_email: auth.user.quotaEmail || auth.user.planEmail, p_feature: feature, p_limit: limit,
     });
     if (error) {
       console.warn("[quota] rpc falhou (tabela criada?):", error.message);
       return { allowed: true, skipped: true };
     }
     const row = Array.isArray(data) ? data[0] : data;
+    if (row?.allowed === false && !enforce) {
+      console.warn("[quota] limite atingido (só log, cota não está travando)", { email: auth.user.quotaEmail || auth.user.planEmail, feature, plan: auth.plan, limit, used: row?.used });
+      return { allowed: true, used: Number(row?.used) || 0, limit, soft: true };
+    }
     return { allowed: row?.allowed !== false, used: Number(row?.used) || 0, limit };
   } catch (e) {
     console.warn("[quota] erro:", e?.message || e);

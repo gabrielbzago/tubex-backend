@@ -797,11 +797,82 @@ async function handleSubscriptionEvent(subscription, eventType = "") {
     ...result
   });
 
+  // [upgrade 2026-12-05] Rede de segurança: assinatura nova de quem já tinha outra.
+  if (eventType === "customer.subscription.created") {
+    await alertDuplicateSubscriptions(subscription).catch((err) =>
+      console.warn("[stripe] checagem de duplicada falhou:", err?.message || err));
+  }
+
   // A confirmação só é enviada no evento de encerramento efetivo, nunca no
   // cancel_at_period_end (que mantém a assinatura ativa até o fim do período).
   if (eventType === "customer.subscription.deleted") {
     await completeCancellationRequest(subscription);
   }
+}
+
+// ======================================================
+// [upgrade 2026-12-05] ASSINATURA DUPLICADA
+// Quando nasce uma assinatura e o mesmo cliente (ou o mesmo e-mail, em outro
+// cliente Stripe) já tem OUTRA assinatura TubeX viva, só avisa: log
+// "[stripe] assinatura duplicada" + e-mail ao owner (Resend). NÃO cancela nada
+// sozinho; o Gabriel decide (cancelar a antiga com reembolso proporcional).
+// ======================================================
+const DUPLICATE_LIVE = new Set(["active", "trialing", "past_due", "unpaid"]);
+const __duplicateAlerted = new Set();
+
+async function alertDuplicateSubscriptions(subscription) {
+  const customerId = getCustomerId(subscription.customer);
+  if (!customerId) return;
+  const identity = await getCustomerEmailAndName(customerId);
+  const customerIds = new Set([customerId]);
+  if (identity.email) {
+    try {
+      const list = await stripe.customers.list({ email: identity.email, limit: 10 });
+      for (const c of list.data || []) if (!c.deleted) customerIds.add(c.id);
+    } catch {}
+    try {
+      const { data: rows } = await supabase.from("users").select("stripe_customer_id").ilike("email", identity.email).limit(5);
+      for (const r of rows || []) if (r?.stripe_customer_id) customerIds.add(String(r.stripe_customer_id));
+    } catch {}
+  }
+  const live = [];
+  for (const id of customerIds) {
+    for (const s of await listRelevantSubscriptions(id)) {
+      if (DUPLICATE_LIVE.has(s.status) && getPlanFromSubscription(s)) live.push({ s, customer: id });
+    }
+  }
+  const others = live.filter(({ s }) => s.id !== subscription.id);
+  if (!others.length) return;
+
+  const key = [subscription.id, ...others.map(({ s }) => s.id)].sort().join("|");
+  if (__duplicateAlerted.has(key)) return;
+  __duplicateAlerted.add(key);
+
+  const rows = live.map(({ s, customer }) => ({
+    id: s.id, customer, status: s.status,
+    plan: getPlanFromSubscription(s), billing_cycle: getBillingCycleFromSubscription(s),
+    price: getPriceIdFromSubscription(s),
+    created: s.created ? new Date(s.created * 1000).toISOString() : null,
+    nova: s.id === subscription.id,
+  }));
+  console.error("[stripe] assinatura duplicada", { email: identity.email, nova: subscription.id, assinaturas: rows });
+
+  const apiKey = String(process.env.RESEND_API_KEY || "").trim();
+  const from = String(process.env.RESEND_FROM_EMAIL || "").trim();
+  const to = normalizeEmail(process.env.TUBEX_ALERT_EMAIL || process.env.TUBEX_OWNER_EMAIL || "gabrielbzago@gmail.com");
+  if (!apiKey || !from || !to) return;
+  const lines = rows.map((r) =>
+    `<li>${escapeEmailHtml(r.id)} — ${escapeEmailHtml(r.plan)} ${escapeEmailHtml(r.billing_cycle || "")} — ${escapeEmailHtml(r.status)} — cliente ${escapeEmailHtml(r.customer)} — criada ${escapeEmailHtml(r.created || "?")}${r.nova ? " <b>(NOVA)</b>" : ""}</li>`).join("");
+  const html = `<h2>Assinatura duplicada no TubeX</h2>
+    <p>O cliente <b>${escapeEmailHtml(identity.email || customerId)}</b> ficou com mais de uma assinatura ativa:</p>
+    <ul>${lines}</ul>
+    <p>Nada foi cancelado automaticamente. No painel da Stripe, cancele a antiga (com reembolso proporcional, se for o caso).</p>`;
+  const r = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ from, to: [to], subject: `TubeX — assinatura duplicada (${identity.email || customerId})`, html }),
+  });
+  if (!r.ok) console.warn("[stripe] alerta de duplicada não enviado:", r.status);
 }
 
 async function handleInvoiceEvent(invoice) {

@@ -1,6 +1,7 @@
 import Stripe from "stripe";
 import { createClient } from "@supabase/supabase-js";
 import { requireUser, planPayloadFor, issuePrincipalPass, isBrandEmail } from "./_auth.js";
+import { handleCheckoutStart, handleUpgrade, blockLegacyIfSubscribed } from "./_checkout.js";
 
 // ======================================================
 // 🔥 SUPABASE
@@ -100,6 +101,9 @@ async function handleCheckout(req, res){
   try {
     const email = String(q.email || q.prefilled_email || "").trim();
     const validEmail = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email);
+
+    // [upgrade 2026-12-05] Link antigo de quem JÁ assina: não cria outra assinatura.
+    if (validEmail && await blockLegacyIfSubscribed(req, res, email)) return;
     const ref = String(q.ref || q.client_reference_id || "")
       .replace(/[^A-Za-z0-9_-]/g, "").slice(0, 200);
 
@@ -166,6 +170,14 @@ export default async function handler(req, res){
   // ====================================================
   // 🚫 METHOD
   // ====================================================
+  // [upgrade 2026-12-05] Troca de plano sem assinatura duplicada (ver _checkout.js).
+  if(req.query?.upgrade){
+    return handleUpgrade(req, res);
+  }
+  if(req.method === "POST" && req.query?.action === "start"){
+    return handleCheckoutStart(req, res);
+  }
+
   if(req.method === "GET" && (req.query?.plan || req.query?.checkout || req.query?.config)){
     return handleCheckout(req, res);
   }

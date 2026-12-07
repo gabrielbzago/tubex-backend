@@ -44,10 +44,10 @@ let __sb = null;
 const sb = () => (__sb ||= createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY));
 
 const norm = (v) => String(v || "").trim().toLowerCase();
-const PLANS = new Set(["start", "pro", "expert"]);
+const PLANS = new Set(["start", "pro", "expert", "legend"]);
 const CYCLES = { monthly: "monthly", month: "monthly", mensal: "monthly", annual: "annual", anual: "annual", year: "annual", yearly: "annual" };
 const RANK = { free: 0, start: 1, member: 1, pro: 2, expert: 3, legend: 4 };
-const LIVE_STATUSES = new Set(["active", "trialing", "past_due", "unpaid"]);
+const LIVE_STATUSES = new Set(["active", "trialing", "past_due", "unpaid", "incomplete"]);
 
 export function appUrl() {
   return String(process.env.TUBEX_APP_URL || process.env.APP_URL || "https://tubexai.com.br").trim().replace(/\/+$/, "");
@@ -100,26 +100,37 @@ export function subscriptionPlan(sub) {
 export async function findCustomers(emails) {
   const stripe = stripeClient();
   const ids = [];
-  for (const email of [...new Set(emails.map(norm).filter(Boolean))].slice(0, 5)) {
-    try {
-      const { data } = await sb().from("users").select("stripe_customer_id").ilike("email", email.replace(/[\\%_]/g, (c) => `\\${c}`)).limit(5);
-      for (const r of data || []) if (r?.stripe_customer_id) ids.push(String(r.stripe_customer_id));
-    } catch {}
-    try {
-      const list = await stripe.customers.list({ email, limit: 10 });
-      for (const c of list.data || []) if (!c.deleted) ids.push(c.id);
-    } catch (e) { console.warn("[checkout] customers.list:", e?.message || e); }
+  const normalizedEmails = [...new Set((Array.isArray(emails) ? emails : []).map(norm).filter(Boolean))].slice(0, 5);
+  if (!normalizedEmails.length) throw new Error("checkout_verified_email_missing");
+  for (const email of normalizedEmails) {
+    // A false negative here can bill an existing subscriber twice: fail closed.
+    const { data, error } = await sb().from("users").select("stripe_customer_id")
+      .ilike("email", email.replace(/[\\%_]/g, (c) => `\\${c}`)).limit(5);
+    if (error) throw new Error(`checkout_customer_lookup_failed: ${error.message || error.code || "supabase"}`);
+    for (const row of data || []) if (row?.stripe_customer_id) ids.push(String(row.stripe_customer_id));
+    const list = await stripe.customers.list({ email, limit: 100 });
+    for (const customer of list.data || []) if (!customer.deleted) ids.push(customer.id);
   }
   return [...new Set(ids)];
 }
+
 export async function liveSubscriptions(customerIds) {
   const stripe = stripeClient();
   const out = [];
   for (const customer of customerIds) {
-    try {
-      const page = await stripe.subscriptions.list({ customer, status: "all", limit: 50, expand: ["data.items.data.price.product"] });
-      for (const s of page.data || []) if (LIVE_STATUSES.has(s.status)) out.push(s);
-    } catch (e) { console.warn("[checkout] subscriptions.list:", customer, e?.message || e); }
+    let starting_after;
+    do {
+      const page = await stripe.subscriptions.list({
+        customer, status: "all", limit: 100,
+        expand: ["data.items.data.price.product"],
+        ...(starting_after ? { starting_after } : {})
+      });
+      for (const subscription of page.data || []) {
+        if (LIVE_STATUSES.has(subscription.status)) out.push(subscription);
+      }
+      if (!page.has_more || !page.data?.length) break;
+      starting_after = page.data[page.data.length - 1].id;
+    } while (starting_after);
   }
   return out;
 }
@@ -211,9 +222,20 @@ export async function handleCheckoutStart(req, res) {
   const user = auth.user;
   const emails = user ? (user.source === "supabase" ? user.emails : [user.planEmail]) : [];
   let customers = [];
+  let subs = [];
   if (user) {
-    customers = await findCustomers(emails);
-    const subs = await liveSubscriptions(customers);
+    try {
+      customers = await findCustomers(emails);
+      subs = await liveSubscriptions(customers);
+    } catch (error) {
+      console.error("[checkout] identidade/assinatura não pôde ser confirmada; checkout bloqueado", error?.message || error);
+      return res.status(503).json({ success: false, error: "subscription_status_unavailable", message: "Não foi possível confirmar sua assinatura atual. Nenhuma nova cobrança foi iniciada; tente novamente em instantes." });
+    }
+  }
+  if (user) {
+    if (subs.some((s) => s.status === "incomplete")) {
+      return res.status(409).json({ success: false, error: "subscription_pending", message: "Existe um pagamento de assinatura pendente nesta conta. Conclua ou cancele esse pagamento antes de iniciar outra assinatura." });
+    }
     const tubexSubs = subs.map((s) => ({ s, info: subscriptionPlan(s) }));
     if (tubexSubs.length) {
       if (tubexSubs.length > 1) {
@@ -253,6 +275,7 @@ export async function handleCheckoutStart(req, res) {
   if (user?.planEmail) metadata.tubex_email = user.planEmail;
   const params = {
     mode: "subscription",
+    custom_text: { submit: { message: "Use no Stripe o mesmo e-mail da sua conta TubeX vinculada ao canal do YouTube. Se usar outro e-mail, sua assinatura poderá não ser reconhecida na conta." } },
     line_items: [{ price: priceId, quantity: 1 }],
     success_url: `${appUrl()}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: `${appUrl()}/?checkout=cancelled`,
@@ -383,7 +406,10 @@ export async function blockLegacyIfSubscribed(req, res, email) {
       <a class="btn" href="${esc(appUrl())}/?tab=account">Abrir minha conta</a>`);
     return true;
   } catch (err) {
-    console.warn("[checkout] verificação de assinatura falhou:", err?.message || err);
-    return false;
+    console.error("[checkout] verificação de assinatura falhou; checkout bloqueado:", err?.message || err);
+    page(res, 503, "Não foi possível confirmar sua assinatura", `<h1>Não foi possível confirmar sua assinatura</h1>
+      <p>Por segurança, nenhum novo plano foi iniciado. Tente novamente em instantes ou entre em contato com o suporte.</p>
+      <a class="btn" href="${esc(appUrl())}/?tab=billing">Voltar ao TubeX</a>`);
+    return true;
   }
 }

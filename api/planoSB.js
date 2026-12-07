@@ -17,7 +17,7 @@ const supabase = createClient(
 // O valor de cada variável deve ser um Price ID (price_...), não uma URL.
 // GET /api/checkout?plan=start&cycle=monthly
 // ======================================================
-const CHECKOUT_PLANS = new Set(["start", "pro", "expert"]);
+const CHECKOUT_PLANS = new Set(["start", "pro", "expert", "legend"]);
 const CHECKOUT_CYCLES = new Set(["monthly", "annual"]);
 let stripeCheckoutClient = null;
 
@@ -102,6 +102,18 @@ async function handleCheckout(req, res){
     const email = String(q.email || q.prefilled_email || "").trim();
     const validEmail = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email);
 
+    // Links públicos antigos precisam do e-mail para detectar assinatura existente.
+    // Sem e-mail, pedir identificação em vez de criar checkout sem vínculo com a conta.
+    if (!validEmail) {
+      const action = `/api/checkout?plan=${encodeURIComponent(plan)}&cycle=${encodeURIComponent(cycle)}`;
+      const safeRef = String(q.ref || q.client_reference_id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 200);
+      const hiddenRef = safeRef ? `<input type="hidden" name="ref" value="${safeRef}">` : "";
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store");
+      return res.end(`<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Assinatura TubeX</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0f17;color:#e8ecf3;font:16px system-ui}.card{max-width:460px;margin:24px;padding:28px;border:1px solid #273044;border-radius:18px;background:#141a26}h1{font-size:23px}p{line-height:1.55;color:#b9c2d3}input{box-sizing:border-box;width:100%;padding:13px;border:1px solid #46536a;border-radius:10px;background:#0b0f17;color:#fff}button{margin-top:14px;padding:12px 18px;border:0;border-radius:10px;background:#ffd84d;color:#171717;font-weight:800}</style><main class="card"><h1>Confirme seu e-mail TubeX</h1><p>Informe o mesmo e-mail que você usa para entrar no TubeX e que está vinculado ao seu canal do YouTube. Assim, o plano será associado à conta correta e evitamos uma segunda assinatura.</p><form method="GET" action="/api/checkout"><input type="hidden" name="plan" value="${plan}"><input type="hidden" name="cycle" value="${cycle}">${hiddenRef}<label for="email">E-mail da conta TubeX</label><input id="email" name="email" type="email" autocomplete="email" required placeholder="voce@exemplo.com"><button type="submit">Continuar para o Stripe</button></form></main></html>`);
+    }
+
     // [upgrade 2026-12-05] Link antigo de quem JÁ assina: não cria outra assinatura.
     if (validEmail && await blockLegacyIfSubscribed(req, res, email)) return;
     const ref = String(q.ref || q.client_reference_id || "")
@@ -117,9 +129,11 @@ async function handleCheckout(req, res){
       tubex_source: "tubex_checkout"
     };
     if (ref) metadata.affiliate_ref = ref;
+    if (validEmail) metadata.tubex_email = email;
 
     const sessionParams = {
       mode: "subscription",
+      custom_text: { submit: { message: "Use no Stripe o mesmo e-mail da sua conta TubeX vinculada ao canal do YouTube. Se usar outro e-mail, sua assinatura poderá não ser reconhecida na conta." } },
       line_items: [{ price: priceId, quantity: 1 }],
       success_url: `${appUrl}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${appUrl}/?checkout=cancelled`,

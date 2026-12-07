@@ -402,14 +402,13 @@ export async function blockLegacyIfSubscribed(req, res, email) {
     console.warn("[checkout] link antigo de quem já assina: nova assinatura bloqueada", { email: e, subs: subs.map((s) => s.id) });
     page(res, 200, "Você já assina o TubeX", `<h1>Você já tem uma assinatura TubeX</h1>
       <p>Para não cobrar duas vezes, a troca de plano é feita na assinatura que você já tem.</p>
-      <p>Abra o TubeX logado (extensão atualizada ou site) e clique no plano que você quer: mostramos a diferença proporcional antes de confirmar.</p>
+      <p>Abra o TubeX logado e escolha o plano desejado; a assinatura atual será atualizada.</p>
       <a class="btn" href="${esc(appUrl())}/?tab=account">Abrir minha conta</a>`);
     return true;
   } catch (err) {
-    console.error("[checkout] verificação de assinatura falhou; checkout bloqueado:", err?.message || err);
-    page(res, 503, "Não foi possível confirmar sua assinatura", `<h1>Não foi possível confirmar sua assinatura</h1>
-      <p>Por segurança, nenhum novo plano foi iniciado. Tente novamente em instantes ou entre em contato com o suporte.</p>
-      <a class="btn" href="${esc(appUrl())}/?tab=billing">Voltar ao TubeX</a>`);
-    return true;
+    // Compatibilidade: no link legado, se a consulta falhar, segue para a Stripe.
+    // O fluxo autenticado novo continua bloqueando novas cobranças em caso de falha.
+    console.error("[checkout] verificação indisponível no link legado; seguindo para a Stripe:", err?.message || err);
+    return false;
   }
 }

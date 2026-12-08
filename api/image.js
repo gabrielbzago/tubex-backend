@@ -3,6 +3,12 @@ import { requireUser, consumeQuota } from "./_auth.js";
 // 🎨 TubeX — Image Generator ULTRA (OpenAI + Stability)
 // ======================================================
 
+function tubexThumbOutputSize() {
+  const model = tubexThumbImageModel();
+  // GPT Image 2 supports native 16:9 sizes in multiples of 16.
+  return /^gpt-image-2(?:$|[.-])/i.test(model) ? "2560x1440" : "1536x1024";
+}
+
 function tubexThumbImageModel() {
   const configured = String(process.env.TUBEX_THUMB_MODEL || '').trim();
   if (!configured || configured.toLowerCase() === 'gpt-image-1') return 'gpt-image-2';
@@ -309,7 +315,7 @@ Avoid unnecessary close-up shots.
 
 Avoid important elements touching image borders.
 
-If the request is intended for YouTube, automatically compose the image as a professional 16:9 thumbnail with safe margins and room for optional text.
+If the request is intended for YouTube, render a precise 16:9 landscape thumbnail at 2560x1440 when using GPT Image 2. Keep every subject and text line fully inside an 8% safe margin. Never clip, overflow, crop, overlap, or hide text below the frame. If text is requested, reproduce its exact wording and spelling; fit it by reducing font size and using clean line breaks instead of enlarging or clipping it. Never add unrequested slogans, logos, or extra text.
 
 Otherwise, compose the image according to the requested content.
 
@@ -326,71 +332,43 @@ ${safePrompt}
 
 
    // ======================================================
-    // 🔁 PIPELINE (Stability → OpenAI)
-    // ======================================================
-    global.__tubexPending[key] = (async () => {
-      const fails = [];
-
-      // ===============================
-      // 🥇 STABILITY (econômico)
-      // v4.4.37: a API v2beta só aceita multipart/form-data e devolve
-      // "image" (uma imagem). Antes ia JSON e lia "images": falhava sempre.
-      // ===============================
-      if (process.env.STABILITY_API_KEY) {
-        try {
-          const images = [];
-          for (let i = 0; i < quantidade; i++) {
-            images.push(await tubexStabilityText(tubexShortPrompt(safePrompt)));
-          }
-          console.log("✅ Stability OK:", images.length);
-          global.__tubexCache[key] = images;
-          return images;
-        } catch (e) {
-          fails.push("stability=" + e.message);
-          console.warn("⚠️ Stability falhou → tentando OpenAI", e.message);
-        }
-      } else {
-        fails.push("stability=sem_chave");
-      }
-
-      // ===============================
-      // 🥈 OPENAI
-      // ===============================
-      try {
-        const r = await fetch("https://api.openai.com/v1/images/generations", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${process.env.OPENAI_API_KEY}`
-          },
-          body: JSON.stringify({
-            model: tubexThumbImageModel(),
-            prompt: enhancedPrompt.trim(),
-            size: "1536x1024",
-            quality: process.env.TUBEX_THUMB_QUALITY || "medium",
-            output_format: "jpeg",
-            output_compression: 85,
-            n: quantidade
-          })
-        });
-        const data = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(`http_${r.status} ${data?.error?.code || ""} ${data?.error?.message || ""}`.trim());
-        const images = (data.data || [])
-          .map(img => img?.b64_json ? `data:image/jpeg;base64,${img.b64_json}` : null)
-          .filter(Boolean);
-        if (!images.length) throw new Error("openai_empty");
-        console.log("✅ OpenAI OK");
-        global.__tubexCache[key] = images;
-        return images;
-      } catch (e) {
-        fails.push("openai=" + e.message);
-        console.error("❌ todas as IAs falharam:", fails.join(" | "));
-        const err = new Error("all_engines_failed");
-        err.detail = tubexClean(fails.join(" | "), 300);
-        throw err;
-      }
-
-})(); // 🔥 FECHA O PIPELINE
+    // 🥇 OpenAI primeiro: usa o prompt estratégico completo e gera no canvas 16:9.
+// Stability fica como fallback de disponibilidade.
+global.__tubexPending[key] = (async () => {
+  const fails = [];
+  try {
+    const r = await fetch("https://api.openai.com/v1/images/generations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${process.env.OPENAI_API_KEY}` },
+      body: JSON.stringify({ model: tubexThumbImageModel(), prompt: enhancedPrompt.trim(), size: tubexThumbOutputSize(), quality: "high", output_format: "jpeg", output_compression: 88, n: quantidade })
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`http_${r.status} ${data?.error?.code || ""} ${data?.error?.message || ""}`.trim());
+    const images = (data.data || []).map(img => img?.b64_json ? `data:image/jpeg;base64,${img.b64_json}` : null).filter(Boolean);
+    if (!images.length) throw new Error("openai_empty");
+    console.log("✅ OpenAI thumbnail OK:", images.length, tubexThumbOutputSize());
+    global.__tubexCache[key] = images;
+    return images;
+  } catch (e) {
+    fails.push("openai=" + e.message);
+    console.warn("⚠️ OpenAI thumbnail falhou:", e.message);
+  }
+  if (process.env.STABILITY_API_KEY) {
+    try {
+      const images = [];
+      for (let i = 0; i < quantidade; i++) images.push(await tubexStabilityText(tubexShortPrompt(safePrompt)));
+      console.log("✅ Stability fallback OK:", images.length);
+      global.__tubexCache[key] = images;
+      return images;
+    } catch (e) {
+      fails.push("stability=" + e.message);
+      console.warn("⚠️ Stability fallback falhou:", e.message);
+    }
+  } else fails.push("stability=sem_chave");
+  const err = new Error("all_engines_failed");
+  err.detail = tubexClean(fails.join(" | "), 300);
+  throw err;
+})(); // pipeline concluído
 
     // ======================================================
     // 📤 RESPONSE FINAL (FORA DO PIPELINE)
@@ -491,9 +469,9 @@ function tubexThumbPrompt(mode, prompt, title, currentScoreRaw) {
   }
   if (mode === "edit") {
     return "Edit this thumbnail and apply only the creator's requested change: " + (creatorRequest || user) +
-      "\nKeep the rest identical. Keep 16:9, sharp, and phone-readable.";
+      "\nKeep the rest identical. If asked to fix oversized or clipped text, preserve the exact words, make the type smaller, wrap lines cleanly, and keep every word inside the safe area. Never enlarge text unless explicitly asked. Keep exact 16:9, sharp, and phone-readable.";
   }
-  return "Create a new YouTube thumbnail. Follow the creator's exact requested subject literally; do not replace it with a similar-sounding word or an unrelated theme. Do not add PIX, payment, money, QR codes, logos, or interface elements unless requested.\n" +
+  return "Create a precise 16:9 YouTube thumbnail. Follow the creator's exact requested subject literally. Keep all subjects and requested text fully inside an 8% safe margin. Copy requested text exactly, fit it with smaller type and clean line breaks, and never clip it. Do not add PIX, payment, money, QR codes, logos, slogans, or interface elements unless requested.\n" +
     "Creator's exact idea (highest priority): " + (creatorRequest || user) + "\n" +
     "Video title (context only; never overrides the exact idea): " + t + "\n" +
     "Additional video context: " + user + "\n" + common;
@@ -567,7 +545,7 @@ async function handleImageMode(req, res, body, mode, email) {
 
 function tubexShortPrompt(text) {
   // Stability não segue instruções longas: prompt curto e visual.
-  return tubexClean(`${text}. Professional YouTube thumbnail, 16:9, bold composition, one clear subject, high contrast, vivid saturated colors, sharp focus, dramatic lighting, clean background`, 1800);
+  return tubexClean(`Professional 16:9 YouTube thumbnail. Exact creator request: ${tubexClean(text, 1250)}. Keep all text and subjects inside an 8% safe margin. Copy requested wording exactly, never clip or enlarge it until it overflows. One focal point, clean background, sharp focus, high contrast.`, 1800);
 }
 
 async function tubexReadError(r) {
@@ -587,11 +565,11 @@ async function tubexOpenAIEdit(img, prompt) {
   form.append("model", tubexThumbImageModel());
   form.append("prompt", String(prompt).slice(0, 3800));
   form.append("image", new Blob([img.buf], { type: img.type }), `thumb.${img.ext}`);
-  form.append("size", "1536x1024");
-  form.append("quality", process.env.TUBEX_THUMB_QUALITY || "medium");
+  form.append("size", tubexThumbOutputSize());
+  form.append("quality", "high");
   // gpt-image-2 processa imagens de entrada em alta fidelidade por padrão.
   form.append("output_format", "jpeg");
-  form.append("output_compression", "85");
+  form.append("output_compression", "88");
   form.append("n", "1");
   const r = await fetch("https://api.openai.com/v1/images/edits", {
     method: "POST",

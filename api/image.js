@@ -6,7 +6,8 @@ import { requireUser, consumeQuota } from "./_auth.js";
 function tubexThumbOutputSize() {
   const model = tubexThumbImageModel();
   // GPT Image 2 supports native 16:9 sizes in multiples of 16.
-  return /^gpt-image-2(?:$|[.-])/i.test(model) ? "2560x1440" : "1536x1024";
+  // 1280x720 keeps the exact YouTube 16:9 target while avoiding unnecessary output pixels.
+  return /^gpt-image-2(?:$|[.-])/i.test(model) ? "1280x720" : "1536x1024";
 }
 
 function tubexThumbImageModel() {
@@ -100,12 +101,9 @@ export default async function handler(req, res) {
     // ======================================================
     // 🎯 QUANTIDADE
     // ======================================================
-  let quantidade = 1;
-
-// só gera múltiplas se vier explícito do front
-if (typeof n === "number" && n > 1 && n <= 3) {
-  quantidade = n;
-}
+  // Uma geração por chamada: previne chamadas diretas pedirem 2–3 imagens
+  // cobrando só uma quota. Variações exigem uma solicitação explícita separada.
+  const quantidade = 1;
      
 
      // ======================================================
@@ -315,7 +313,7 @@ Avoid unnecessary close-up shots.
 
 Avoid important elements touching image borders.
 
-If the request is intended for YouTube, render a precise 16:9 landscape thumbnail at 2560x1440 when using GPT Image 2. Keep every subject and text line fully inside an 8% safe margin. Never clip, overflow, crop, overlap, or hide text below the frame. If text is requested, reproduce its exact wording and spelling; fit it by reducing font size and using clean line breaks instead of enlarging or clipping it. Never add unrequested slogans, logos, or extra text.
+If the request is intended for YouTube, render a precise 16:9 landscape thumbnail at 1280x720 when using GPT Image 2. Keep every subject and text line fully inside an 8% safe margin. Never clip, overflow, crop, overlap, or hide text below the frame. If text is requested, reproduce its exact wording and spelling; fit it by reducing font size and using clean line breaks instead of enlarging or clipping it. Never add unrequested slogans, logos, or extra text.
 
 Otherwise, compose the image according to the requested content.
 

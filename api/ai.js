@@ -3936,8 +3936,8 @@ if (groqKey) {
       const detail = (await groqResponse.text()).slice(0, 300);
       providerFailure = { provider: "groq", status: groqResponse.status, detail };
       console.warn("Groq request failed; trying fallback", groqResponse.status, groqModel);
-      // Try next Groq model only for model availability errors; otherwise go to OpenAI.
-      if (![404, 400].includes(groqResponse.status)) break;
+      // Try the other Groq model on transient/rate-limit errors before using paid OpenAI.
+      if (![400, 404, 429, 500, 502, 503, 504].includes(groqResponse.status)) break;
     } catch (error) {
       providerFailure = { provider: "groq", detail: String(error?.message || error).slice(0, 200) };
       console.warn("Groq network failure; trying fallback");

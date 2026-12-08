@@ -254,7 +254,8 @@ Retorne somente a descrição pronta para colar, sem rótulo, aspas ou explicaç
             if (openAiKey) break;
             continue;
           }
-          if (![400,404].includes(attempt.status)) break;
+          // Try the other Groq model on transient/rate-limit errors before paid OpenAI.
+          if (![400, 404, 429, 500, 502, 503, 504].includes(attempt.status)) break;
         } catch { break; }
       }
     }

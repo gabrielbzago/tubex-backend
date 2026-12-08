@@ -122,7 +122,10 @@ export async function liveSubscriptions(customerIds) {
     do {
       const page = await stripe.subscriptions.list({
         customer, status: "all", limit: 100,
-        expand: ["data.items.data.price.product"],
+        // [upgrade2 2026-12-08] Era "data.items.data.price.product" (5 níveis): a Stripe
+        // recusa mais de 4 ("You cannot expand more than 4 levels") e esta busca SEMPRE
+        // falhava. Por isso a troca de plano nunca era detectada e nascia outra assinatura.
+        expand: ["data.items.data.price"],
         ...(starting_after ? { starting_after } : {})
       });
       for (const subscription of page.data || []) {
@@ -228,15 +231,15 @@ export async function handleCheckoutStart(req, res) {
       customers = await findCustomers(emails);
       subs = await liveSubscriptions(customers);
     } catch (error) {
-      console.error("[checkout] identidade/assinatura não pôde ser confirmada; checkout bloqueado", error?.message || error);
-      return res.status(503).json({ success: false, error: "subscription_status_unavailable", message: "Não foi possível confirmar sua assinatura atual. Nenhuma nova cobrança foi iniciada; tente novamente em instantes." });
+      // [upgrade2 2026-12-08] Cliente primeiro: se a consulta falhar, segue o checkout
+      // normal (como antes) e o webhook confere duplicada depois.
+      console.error("[checkout] não deu para consultar a assinatura atual; seguindo com checkout normal", error?.message || error);
+      subs = [];
     }
   }
   if (user) {
-    if (subs.some((s) => s.status === "incomplete")) {
-      return res.status(409).json({ success: false, error: "subscription_pending", message: "Existe um pagamento de assinatura pendente nesta conta. Conclua ou cancele esse pagamento antes de iniciar outra assinatura." });
-    }
-    const tubexSubs = subs.map((s) => ({ s, info: subscriptionPlan(s) }));
+    // "incomplete" = pagamento inicial que não foi concluído (expira em 23 h): não conta.
+    const tubexSubs = subs.filter((s) => s.status !== "incomplete").map((s) => ({ s, info: subscriptionPlan(s) }));
     if (tubexSubs.length) {
       if (tubexSubs.length > 1) {
         console.error("[stripe] assinatura duplicada (detectada no checkout)", {
@@ -397,7 +400,7 @@ export async function blockLegacyIfSubscribed(req, res, email) {
   const e = norm(email);
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) || !stripeClient()) return false;
   try {
-    const subs = await liveSubscriptions(await findCustomers([e]));
+    const subs = (await liveSubscriptions(await findCustomers([e]))).filter((s) => s.status !== "incomplete");
     if (!subs.length) return false;
     console.warn("[checkout] link antigo de quem já assina: nova assinatura bloqueada", { email: e, subs: subs.map((s) => s.id) });
     page(res, 200, "Você já assina o TubeX", `<h1>Você já tem uma assinatura TubeX</h1>

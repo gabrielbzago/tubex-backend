@@ -195,7 +195,27 @@ function getSubscriptionStatusForUser(subscription) {
   return "canceled";
 }
 
+// [pastdue 2026-12-08] Regra do Gabriel: enquanto a Stripe ainda está tentando
+// cobrar a renovação (past_due com próxima tentativa marcada), mantém o plano.
+// Quando as tentativas ACABARAM com falha, volta para Free:
+//   - unpaid (a Stripe marcou como não paga no fim das tentativas), ou
+//   - past_due cuja última fatura não foi paga e NÃO tem próxima tentativa
+//     (next_payment_attempt null). Dependendo da configuração da Stripe a
+//     assinatura fica past_due para sempre; por isso olhamos a fatura.
+// Cliente primeiro: sem a fatura (não veio expandida) ou sem certeza → mantém.
+function retriesExhausted(subscription) {
+  if (!subscription) return false;
+  if (subscription.status === "unpaid") return true;
+  if (subscription.status !== "past_due") return false;
+  const inv = subscription.latest_invoice;
+  if (!inv || typeof inv !== "object") return false;           // sem dado: não rebaixa
+  if (inv.paid === true || inv.status === "paid" || inv.status === "void") return false;
+  if (!["open", "uncollectible"].includes(String(inv.status || ""))) return false;
+  return inv.next_payment_attempt === null || inv.status === "uncollectible";
+}
+
 function subscriptionIsUsable(subscription) {
+  if (retriesExhausted(subscription)) return false;
   return Boolean(subscription && getPriceConfig(subscription));
 }
 
@@ -275,6 +295,8 @@ async function listRelevantSubscriptions(customerId) {
       customer: customerId,
       status: "all",
       limit: 100,
+      // [pastdue 2026-12-08] Fatura mais recente: diz se a Stripe ainda vai tentar cobrar.
+      expand: ["data.latest_invoice"],
       ...(startingAfter ? { starting_after: startingAfter } : {})
     });
 
@@ -423,6 +445,12 @@ async function saveUserState({
     subscriptionId = existingUser.stripe_subscription_id || null;
     canonicalCustomerId =
       existingUser.stripe_customer_id || canonicalCustomerId;
+  }
+
+  // [pastdue 2026-12-08] Owner nunca é alterado pela Stripe.
+  if (existingUser && String(existingUser.plan || "").toLowerCase().trim() === "owner") {
+    console.log("👑 owner: plano não alterado pelo webhook", { userId: existingUser.id });
+    return existingUser.id;
   }
 
   if (existingUser) {
@@ -798,7 +826,11 @@ async function handleSubscriptionEvent(subscription, eventType = "") {
   });
 
   // [upgrade 2026-12-05] Rede de segurança: assinatura nova de quem já tinha outra.
-  if (eventType === "customer.subscription.created") {
+  // [upgrade2 2026-12-08] Também no "updated": a assinatura nova pode nascer
+  // "incomplete" (3D Secure) e só ficar ativa depois.
+  if (eventType === "customer.subscription.created" ||
+      (eventType === "customer.subscription.updated" && ACTIVE_STATUSES.has(subscription.status) &&
+        Number(subscription.created || 0) > Date.now() / 1000 - 3 * 86400)) {
     await alertDuplicateSubscriptions(subscription).catch((err) =>
       console.warn("[stripe] checagem de duplicada falhou:", err?.message || err));
   }
@@ -845,7 +877,46 @@ async function alertDuplicateSubscriptions(subscription) {
   if (!others.length) return;
 
   const key = [subscription.id, ...others.map(({ s }) => s.id)].sort().join("|");
-  if (__duplicateAlerted.has(key)) return;
+  const alreadyAlerted = __duplicateAlerted.has(key);
+
+  // [upgrade2 2026-12-08] AUTO-CORREÇÃO (só com TUBEX_AUTO_CANCEL_DUPLICATE=1).
+  // Regra: a assinatura NOVA precisa estar paga (active/trialing). Cancela só as
+  // ANTIGAS de plano MENOR (upgrade) ou do MESMO plano e ciclo (compra repetida).
+  // Nunca cancela a de plano maior, nunca a nova, nunca com ciclo diferente no
+  // mesmo plano (ex.: anual + mensal) e nunca quando a nova é um plano menor
+  // (pode ser downgrade de propósito): nesses casos só avisa.
+  // cancel(prorate + invoice_now): o tempo não usado vira CRÉDITO no cliente Stripe
+  // da assinatura antiga (abate nas próximas faturas), não reembolso em dinheiro.
+  const autoCanceled = [];
+  const autoSkipped = [];
+  if (String(process.env.TUBEX_AUTO_CANCEL_DUPLICATE || "").trim() === "1") {
+    const newPlan = getPlanFromSubscription(subscription);
+    const newCycle = getBillingCycleFromSubscription(subscription);
+    const newRank = PLAN_RANK[newPlan] ?? -1;
+    const newPaid = ACTIVE_STATUSES.has(subscription.status);
+    for (const { s, customer } of others) {
+      const oldPlan = getPlanFromSubscription(s);
+      const oldRank = PLAN_RANK[oldPlan] ?? 99;
+      const older = Number(s.created || 0) < Number(subscription.created || 0);
+      const lower = oldRank < newRank;
+      const sameExact = oldRank === newRank && getBillingCycleFromSubscription(s) === newCycle;
+      if (!newPaid || !older || !(lower || sameExact) || (!ACTIVE_STATUSES.has(s.status) && s.status !== "past_due")) {
+        autoSkipped.push(s.id);
+        continue;
+      }
+      try {
+        await stripe.subscriptions.cancel(s.id, { prorate: true, invoice_now: true },
+          { idempotencyKey: `tubex-dup-cancel-${s.id}` });
+        autoCanceled.push({ id: s.id, customer, plan: oldPlan, mesmo_cliente: customer === customerId });
+        console.warn("[stripe] duplicada cancelada automaticamente", { email: identity.email, cancelada: s.id, plano: oldPlan, mantida: subscription.id, plano_mantido: newPlan });
+      } catch (err) {
+        autoSkipped.push(s.id);
+        console.error("[stripe] falha ao cancelar duplicada", s.id, err?.message || err);
+      }
+    }
+  }
+
+  if (alreadyAlerted && !autoCanceled.length) return;
   __duplicateAlerted.add(key);
 
   const rows = live.map(({ s, customer }) => ({
@@ -863,10 +934,15 @@ async function alertDuplicateSubscriptions(subscription) {
   if (!apiKey || !from || !to) return;
   const lines = rows.map((r) =>
     `<li>${escapeEmailHtml(r.id)} — ${escapeEmailHtml(r.plan)} ${escapeEmailHtml(r.billing_cycle || "")} — ${escapeEmailHtml(r.status)} — cliente ${escapeEmailHtml(r.customer)} — criada ${escapeEmailHtml(r.created || "?")}${r.nova ? " <b>(NOVA)</b>" : ""}</li>`).join("");
+  const autoHtml = autoCanceled.length
+    ? `<p><b>Cancelada(s) automaticamente</b> (crédito proporcional fica como saldo no cliente Stripe dela, não é reembolso em dinheiro):</p><ul>${autoCanceled.map((a) =>
+        `<li>${escapeEmailHtml(a.id)} — ${escapeEmailHtml(a.plan)} — cliente ${escapeEmailHtml(a.customer)}${a.mesmo_cliente ? "" : " <b>(outro cliente Stripe: o crédito ficou lá; se quiser, reembolse a última fatura dela)</b>"}</li>`).join("")}</ul>`
+      + (autoSkipped.length ? `<p>Não cancelei: ${autoSkipped.map(escapeEmailHtml).join(", ")} (confira na Stripe).</p>` : "")
+    : `<p>Nada foi cancelado automaticamente. No painel da Stripe, cancele a antiga (com reembolso proporcional, se for o caso).</p>`;
   const html = `<h2>Assinatura duplicada no TubeX</h2>
     <p>O cliente <b>${escapeEmailHtml(identity.email || customerId)}</b> ficou com mais de uma assinatura ativa:</p>
     <ul>${lines}</ul>
-    <p>Nada foi cancelado automaticamente. No painel da Stripe, cancele a antiga (com reembolso proporcional, se for o caso).</p>`;
+    ${autoHtml}`;
   const r = await fetch("https://api.resend.com/emails", {
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
@@ -1148,6 +1224,7 @@ export default async function handler(req, res) {
       case "invoice.paid":
       case "invoice.payment_failed":
       case "invoice.payment_succeeded":
+      case "invoice.marked_uncollectible":
         await handleInvoiceEvent(event.data.object);
         break;
 

@@ -230,6 +230,24 @@ async function teamPlanFor(email){
   }
 }
 
+async function manualSheetPlanFor(email) {
+  if (String(process.env.TUBEX_SHEETS_FALLBACK || '').trim() !== '1' || !process.env.SHEETS_URL) return null;
+  try {
+    const response = await fetch(process.env.SHEETS_URL + '?email=' + encodeURIComponent(email), { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+    if (!response.ok) return null;
+    const data = await response.json();
+    let plan = String(data?.plano || data?.plan || '').toLowerCase().trim();
+    if (plan === 'basic' || plan === 'starter') plan = 'start';
+    if (EXPERT_EQUIVALENT_PLANS.has(plan)) plan = 'expert';
+    if (!['start', 'pro', 'expert'].includes(plan)) return null;
+    console.info('[plan] plano manual de contingência validado no Sheets:', plan);
+    return { success: true, fallback: true, source: 'sheets', email, plan, status: 'approved' };
+  } catch (err) {
+    console.warn('[plan] fallback manual de Sheets indisponível:', String(err?.message || err));
+    return null;
+  }
+}
+
 export async function planPayloadFor(email) {
   try {
     const { data: rowsRaw, error } = await sb()
@@ -240,6 +258,9 @@ export async function planPayloadFor(email) {
     let data = null;
     if (error) {
       console.error("💥 supabase error:", error);
+      // Fallback manual só quando TUBEX_SHEETS_FALLBACK=1, inclusive em emergência.
+      const manualPlan = await manualSheetPlanFor(email);
+      if (manualPlan) return manualPlan;
       return { success: false, error: "plan_lookup_failed", fallback: true };
     }
     // [hotfix 2026-12-05] Antes era maybeSingle(): com 2+ linhas do mesmo e-mail
@@ -258,18 +279,8 @@ export async function planPayloadFor(email) {
     if (rows.length > 1) console.warn("[plan] e-mail com linhas duplicadas em users:", email, rows.length);
 
     if (!data) {
-      // Planilha só para testes (TUBEX_SHEETS_FALLBACK=1). Ver planoSB.
-      if (String(process.env.TUBEX_SHEETS_FALLBACK || "").trim() === "1" && process.env.SHEETS_URL) try {
-        const sheetRes = await fetch(process.env.SHEETS_URL + `?email=${encodeURIComponent(email)}`);
-        const sheetData = await sheetRes.json();
-        console.log("📄 SHEETS FALLBACK:", sheetData);
-        if (sheetData && sheetData.plano && sheetData.plano !== "free") {
-          return { success: true, fallback: true, source: "sheets", email,
-            plan: String(sheetData.plano).toLowerCase().trim(), status: "approved" };
-        }
-      } catch (err) {
-        console.warn("⚠ fallback sheets error:", err);
-      }
+      const manualPlan = await manualSheetPlanFor(email);
+      if (manualPlan) return manualPlan;
       const teamNotFound = await teamPlanFor(email);
       if (teamNotFound) return teamNotFound;
       return { success: true, plan: "free", plano: "free", fallback: false };
@@ -288,11 +299,15 @@ export async function planPayloadFor(email) {
     if (!["active","approved","trialing","past_due"].includes(status)) {
       const teamInactive = await teamPlanFor(email);
       if (teamInactive) return teamInactive;
+      const manualPlan = await manualSheetPlanFor(email);
+      if (manualPlan) return manualPlan;
       return { success: true, plan: "free", status, fallback: false };
     }
     if (plan === "free") {
       const teamFree = await teamPlanFor(email);
       if (teamFree) return teamFree;
+      const manualPlan = await manualSheetPlanFor(email);
+      if (manualPlan) return manualPlan;
     }
     return { success: true, fallback: false, email: data.email, plan, plano: plan, tier_name: tierName, status,
       affiliate_code: data.affiliate_code || null, stripe_customer_id: data.stripe_customer_id || null };
@@ -453,6 +468,7 @@ export async function requireUser(req, res, { route = "?", body = null } = {}) {
 const UNLIMITED = 100000;
 const DEFAULT_QUOTAS = {
   // background.js getThumbnailLimitByPlan: free 2, start 3, member 10, pro 20, expert/owner ilimitado
+  // (no servidor estes limites por plano só LOGAM; o que trava é o teto anti-abuso abaixo)
   image: { free: 2, start: 3, member: 10, pro: 20, expert: UNLIMITED, owner: UNLIMITED },
   // Teto de todas as IAs de texto juntas (títulos, descrições, roteiros, análises, cw_*...).
   // Soma folgada dos limites por recurso da extensão; serve para barrar abuso.
@@ -470,12 +486,52 @@ function quotaLimit(feature, plan) {
 }
 
 // Retorna { allowed, used, limit } — allowed:true se não deu para contar.
+// [custo 2026-12-09] Teto anti-abuso de thumbnails: 50 por dia por e-mail, em
+// qualquer plano (Owner fora). Gabriel aprovou. Os limites por plano (Free 2,
+// Start 3...) continuam só na extensão e no log, para nunca travar pagante por
+// plano lido errado (incidente 05/12). Se a contagem falhar, libera.
+// TUBEX_IMAGE_DAILY_CAP muda o teto.
+function imageDailyCap() {
+  const v = Number(String(process.env.TUBEX_IMAGE_DAILY_CAP || "").trim());
+  return Number.isFinite(v) && v >= 10 ? Math.floor(v) : 50;
+}
+
+async function consumeImageQuota(auth) {
+  const plan = norm(auth.plan);
+  if (plan === "owner") return { allowed: true, skipped: true };
+  const email = auth.user.quotaEmail || auth.user.planEmail || auth.user.email;
+  if (!email) return { allowed: true, skipped: true };
+  const cap = imageDailyCap();
+  const planLimit = auth.planKnown ? quotaLimit("image", auth.plan) : UNLIMITED;
+  const enforcePlan = auth.planKnown && (authRequired() || String(process.env.TUBEX_QUOTA_ENFORCE || "").trim() === "1");
+  const limit = enforcePlan ? Math.max(1, Math.min(planLimit, cap)) : cap;
+  try {
+    const { data, error } = await sb().rpc("consume_tubex_usage", { p_email: email, p_feature: "image", p_limit: limit });
+    if (error) {
+      console.warn("[quota] rpc falhou (tabela criada?):", error.message);
+      return { allowed: true, skipped: true };
+    }
+    const row = Array.isArray(data) ? data[0] : data;
+    const used = Number(row?.used) || 0;
+    if (row?.allowed === false) {
+      console.warn("[quota] teto de thumbnails atingido", { email, plan, limit, used });
+      return { allowed: false, used, limit };
+    }
+    if (used > planLimit) console.info("[quota] thumbnails acima do limite do plano (só log)", { email, plan, planLimit, used });
+    return { allowed: true, used, limit };
+  } catch (e) {
+    console.warn("[quota] erro:", e?.message || e);
+    return { allowed: true, skipped: true };
+  }
+}
+
 export async function consumeQuota(auth, feature) {
   if (!auth?.user) return { allowed: true, skipped: true };
+  if (feature === "image") return consumeImageQuota(auth);
   if (!auth.planKnown) return { allowed: true, skipped: true };
   const limit = quotaLimit(feature, auth.plan);
   // [hotfix 2026-12-05] Na transição a cota só CONTA e LOGA; bloqueia só com
-  // TUBEX_REQUIRE_AUTH=1 ou TUBEX_QUOTA_ENFORCE=1.
+  // TUBEX_REQUIRE_AUTH=1 ou TUBEX_QUOTA_ENFORCE=1. (Imagem: ver consumeImageQuota.)
   const enforce = authRequired() || String(process.env.TUBEX_QUOTA_ENFORCE || "").trim() === "1";
   if (limit <= 0) return enforce ? { allowed: false, used: 0, limit } : { allowed: true, skipped: true };
   try {

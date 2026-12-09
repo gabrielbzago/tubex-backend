@@ -3692,16 +3692,16 @@ console.log("================================");
 const model =
 
     tipo === "video_analysis"
-        ? "gpt-4.1"
+        ? TUBEX_OPENAI_HEAVY_MODEL
 
     : tipo === "strategy"
-        ? "gpt-4.1"
+        ? TUBEX_OPENAI_HEAVY_MODEL
 
     : tipo === "diagnosis"
-        ? "gpt-4.1"
+        ? TUBEX_OPENAI_HEAVY_MODEL
 
     : tipo === "script_generator"
-        ? "gpt-4.1"
+        ? TUBEX_OPENAI_HEAVY_MODEL
 
 	: tipo === "title_score"
 	? "gpt-4o-mini"
@@ -3913,7 +3913,7 @@ if (groqKey) {
           // gpt-oss é modelo de raciocínio: o limite de tokens inclui o raciocínio.
           // Com 1200 fixos o raciocínio consumia tudo e a resposta vinha vazia
           // ("Não foi possível gerar os títulos"). Damos folga e pedimos raciocínio curto.
-          max_completion_tokens: (Number(maxTokens) || 1200) + (isEditorTextTask ? 1000 : 1500),
+          max_completion_tokens: tubexGroqFitTokens(requestMessages, (Number(maxTokens) || 1200) + (isEditorTextTask ? 1000 : 1500), Number(maxTokens) || 1200),
           reasoning_effort: (isEditorTextTask || tipo === "title_score" || tipo === "niche") ? "low" : "medium",
           include_reasoning: false
         })
@@ -4756,6 +4756,32 @@ if (tipo !== "seo_workspace") {
 // dados do plano grátis (com revisão humana) para melhorar produtos.
 // ======================================================================
 
+// [custo 2026-12-09] Reserva paga da OpenAI para análises pesadas
+// (video_analysis, strategy, diagnosis, script_generator, roteiro do Workspace).
+// Era gpt-4.1 (US$2/US$8 por 1M tokens); gpt-4.1-mini custa 5x menos.
+// Para voltar ao antigo: AI_OPENAI_HEAVY_MODEL=gpt-4.1 na Vercel.
+const TUBEX_OPENAI_HEAVY_MODEL = String(process.env.AI_OPENAI_HEAVY_MODEL || "").trim() || "gpt-4.1-mini";
+
+// [custo 2026-12-09] Groq grátis tem limite de 8K tokens por minuto e conta
+// prompt + max_completion_tokens: pedido maior volta 413 e caía direto na OpenAI paga.
+// Se couber com folga (resposta + ~400 de raciocínio), reduz o teto para caber.
+// Se não couber, manda como antes (no plano pago da Groq passa normalmente).
+// No plano pago, defina GROQ_TPM_LIMIT com o limite da conta (ex.: 250000).
+function tubexGroqFitTokens(messages, wanted, base) {
+  try {
+    const tpm = Number(process.env.GROQ_TPM_LIMIT) || 8000;
+    const chars = (messages || []).reduce((n, m) => n + String(m?.content || "").length, 0);
+    const promptTokens = Math.ceil(chars / 3) + 50 * (messages || []).length;
+    const budget = tpm - promptTokens - 150;
+    const want = Number(wanted) || 1200;
+    if (want <= budget) return want;
+    if (budget >= (Number(base) || 0) + 400) return Math.floor(budget);
+    return want;
+  } catch {
+    return wanted;
+  }
+}
+
 const TUBEX_AI_FLAG_TTL_MS = 60 * 1000;
 
 async function tubexAiCascadeEnabled() {
@@ -4914,16 +4940,17 @@ async function tubexAiCascade(opts) {
   const env = (k) => String(process.env[k] || "").trim();
 
   const attempts = [];
+  const groqMaxTokens = tubexGroqFitTokens(messages, baseTokens + extra, baseTokens);
   if (env("GROQ_API_KEY")) {
     // 120b primeiro: o 20b dava títulos e descrições genéricos (03/12/2026).
     for (const model of ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]) {
       attempts.push({
         provider: "groq", model, timeout: 30000,
         url: "https://api.groq.com/openai/v1/chat/completions", key: env("GROQ_API_KEY"),
-        body: { model, messages, temperature: opts.temperature, max_completion_tokens: baseTokens + extra,
+        body: { model, messages, temperature: opts.temperature, max_completion_tokens: groqMaxTokens,
           reasoning_effort: opts.reasoningEffort || "medium", include_reasoning: false,
           ...(useJson ? { response_format: { type: "json_object" } } : {}) },
-        lean: { model, messages, temperature: opts.temperature, max_completion_tokens: baseTokens + extra }
+        lean: { model, messages, temperature: opts.temperature, max_completion_tokens: groqMaxTokens }
       });
     }
   }
@@ -5416,7 +5443,7 @@ Responda só: {"titulos":[{"titulo":"","padrao":"","porque":"","nota":0}]}`
     return {
       // ~1,6 token por palavra em português + campos do JSON. Cabe no limite do Groq.
       maxTokens: Math.min(4600, Math.round(words * 1.9) + 1100), temperature: 0.75,
-      reasoningEffort: "low", extraTokens: 1200, openAiModel: "gpt-4.1",
+      reasoningEffort: "low", extraTokens: 1200, openAiModel: TUBEX_OPENAI_HEAVY_MODEL,
       system: "Você é roteirista-chefe de canais grandes do YouTube Brasil. Escreve roteiros falados que prendem do primeiro ao último segundo e cumprem exatamente a promessa do título. Responde só JSON válido.",
       user: `TÍTULO EXATO DO VÍDEO: ${title}
 ${cwLine(p.keyword, 100) ? `PALAVRA-CHAVE: ${cwLine(p.keyword, 100)}\n` : ""}FORMATO: ${isShorts ? "Shorts vertical, até 60 segundos" : `vídeo longo de cerca de ${Math.round(words / 140)} minutos`}

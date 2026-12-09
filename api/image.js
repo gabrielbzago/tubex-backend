@@ -4,18 +4,102 @@ import { requireUser, consumeQuota } from "./_auth.js";
 // ======================================================
 
 function tubexThumbOutputSize() {
-  const model = tubexThumbImageModel();
+  return tubexThumbOutputSizeFor(tubexThumbImageModel());
+}
+
+function tubexThumbOutputSizeFor(model) {
   // GPT Image 2 supports native 16:9 sizes in multiples of 16.
   // 1280x720 keeps the exact YouTube 16:9 target while avoiding unnecessary output pixels.
-  return /^gpt-image-2(?:$|[.-])/i.test(model) ? "1280x720" : "1536x1024";
+  return /^gpt-image-2(?:$|-\d{4})/i.test(model) ? "1280x720" : "1536x1024";
 }
+
+// [custo 2026-12-09] Padrão = gpt-image-2.5-flare em "medium" (o mesmo do site):
+// ~US$0,01-0,02 por thumb contra ~US$0,17-0,45 do gpt-image-2 "high".
+// TUBEX_THUMB_MODEL / TUBEX_THUMB_QUALITY mudam sem mexer no código.
+// Se o modelo principal recusar (400/404 que não seja filtro de segurança),
+// tenta de novo com o gpt-image-2 em "medium" (fail-open: ninguém fica sem thumb).
+const TUBEX_THUMB_DEFAULT_MODEL = 'gpt-image-2.5-flare';
+const TUBEX_THUMB_SAFE_MODEL = 'gpt-image-2';
 
 function tubexThumbImageModel() {
   const configured = String(process.env.TUBEX_THUMB_MODEL || '').trim();
-  if (!configured || configured.toLowerCase() === 'gpt-image-1') return 'gpt-image-2';
+  if (!configured || configured.toLowerCase() === 'gpt-image-1') return TUBEX_THUMB_DEFAULT_MODEL;
   return configured;
 }
 
+function tubexThumbQuality() {
+  const q = String(process.env.TUBEX_THUMB_QUALITY || '').trim().toLowerCase();
+  return ['low', 'medium', 'high', 'xhigh', 'max', 'auto'].includes(q) ? q : 'medium';
+}
+
+// Erro de parâmetro/modelo (não de segurança): vale tentar o modelo reserva.
+function tubexThumbShouldRetrySafe(model, message) {
+  if (model === TUBEX_THUMB_SAFE_MODEL) return false;
+  const msg = String(message || '');
+  if (/safety|moderation|content_policy/i.test(msg)) return false;
+  return /^http_(400|404)\b/.test(msg);
+}
+
+// Só registra tokens e custo estimado (nunca o prompt). Preço por 1M tokens
+// (gpt-image-2 / 2.5): texto US$5, imagem de entrada US$8, saída US$30.
+function tubexThumbLogUsage(where, model, quality, usage) {
+  try {
+    if (!usage) return;
+    const inDet = usage.input_tokens_details || {};
+    const textIn = Number(inDet.text_tokens) || 0;
+    const imageIn = Number(inDet.image_tokens) || Math.max(0, (Number(usage.input_tokens) || 0) - textIn);
+    const out = Number(usage.output_tokens) || 0;
+    const usd = (textIn * 5 + imageIn * 8 + out * 30) / 1e6;
+    console.info('[thumb-cost]', where, model, quality, `in_text=${textIn}`, `in_img=${imageIn}`, `out=${out}`, `usd~${usd.toFixed(4)}`);
+  } catch {}
+}
+
+function tubexGeminiAvailable() {
+  return Boolean(String(process.env.GEMINI_API_KEY || '').trim());
+}
+
+// Gemini primeiro só com TUBEX_THUMB_PROVIDER=gemini (custa ~US$0,034, mais que o
+// gpt-image-2.5 medium). Em "auto" ele vira reserva da OpenAI quando houver chave.
+function tubexGeminiPreferred() {
+  const provider = String(process.env.TUBEX_THUMB_PROVIDER || 'auto').trim().toLowerCase();
+  return tubexGeminiAvailable() && provider === 'gemini';
+}
+
+function tubexGeminiAsFallback() {
+  const provider = String(process.env.TUBEX_THUMB_PROVIDER || 'auto').trim().toLowerCase();
+  return tubexGeminiAvailable() && provider !== 'openai' && provider !== 'gemini';
+}
+
+// Gemini 3.1 Flash Lite Image (Nano Banana 2 Lite): low-cost 16:9 output.
+// The OpenAI path remains a fallback for production continuity.
+async function tubexGeminiImage(prompt, sourceImage = null) {
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) throw new Error('gemini_key_missing');
+  const parts = [{ text: String(prompt || '').slice(0, 3800) }];
+  if (sourceImage?.buf?.length) {
+    parts.push({ inlineData: { mimeType: sourceImage.type || 'image/jpeg', data: sourceImage.buf.toString('base64') } });
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 90000);
+  let response;
+  try {
+    response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite-image:generateContent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts }],
+        generationConfig: { responseModalities: ['TEXT', 'IMAGE'], imageConfig: { aspectRatio: '16:9' } }
+      }),
+      signal: controller.signal
+    });
+  } finally { clearTimeout(timeout); }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(`gemini_http_${response.status} ${tubexClean(data?.error?.message || '', 220)}`.trim());
+  const imagePart = (data?.candidates || []).flatMap(candidate => candidate?.content?.parts || []).find(part => part?.inlineData?.data);
+  if (!imagePart) throw new Error('gemini_empty_image');
+  const mime = /^image\/(png|jpeg|webp)$/i.test(imagePart.inlineData.mimeType || '') ? imagePart.inlineData.mimeType : 'image/png';
+  return `data:${mime};base64,${imagePart.inlineData.data}`;
+}
 export default async function handler(req, res) {
 
  // ======================================================
@@ -330,26 +414,41 @@ ${safePrompt}
 
 
    // ======================================================
-    // 🥇 OpenAI primeiro: usa o prompt estratégico completo e gera no canvas 16:9.
+    // 🥇 Gemini Flash-Lite primeiro quando há chave; OpenAI mantém fallback estratégico em 16:9.
 // Stability fica como fallback de disponibilidade.
 global.__tubexPending[key] = (async () => {
   const fails = [];
+  if (tubexGeminiPreferred()) {
+    try {
+      const image = await tubexGeminiImage(enhancedPrompt.trim());
+      const images = [image];
+      console.log('✅ Gemini thumbnail OK: 1 image, 16:9');
+      global.__tubexCache[key] = images;
+      return images;
+    } catch (e) {
+      fails.push('gemini=' + e.message);
+      console.warn('⚠️ Gemini thumbnail falhou; usando fallback:', e.message);
+    }
+  }
   try {
-    const r = await fetch("https://api.openai.com/v1/images/generations", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${process.env.OPENAI_API_KEY}` },
-      body: JSON.stringify({ model: tubexThumbImageModel(), prompt: enhancedPrompt.trim(), size: tubexThumbOutputSize(), quality: "high", output_format: "jpeg", output_compression: 88, n: quantidade })
-    });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(`http_${r.status} ${data?.error?.code || ""} ${data?.error?.message || ""}`.trim());
-    const images = (data.data || []).map(img => img?.b64_json ? `data:image/jpeg;base64,${img.b64_json}` : null).filter(Boolean);
-    if (!images.length) throw new Error("openai_empty");
-    console.log("✅ OpenAI thumbnail OK:", images.length, tubexThumbOutputSize());
+    const images = await tubexOpenAIGenerate(enhancedPrompt.trim(), quantidade);
     global.__tubexCache[key] = images;
     return images;
   } catch (e) {
     fails.push("openai=" + e.message);
     console.warn("⚠️ OpenAI thumbnail falhou:", e.message);
+  }
+  if (tubexGeminiAsFallback()) {
+    try {
+      const image = await tubexGeminiImage(enhancedPrompt.trim());
+      const images = [image];
+      console.log('✅ Gemini thumbnail (reserva) OK');
+      global.__tubexCache[key] = images;
+      return images;
+    } catch (e) {
+      fails.push('gemini=' + e.message);
+      console.warn('⚠️ Gemini thumbnail (reserva) falhou:', e.message);
+    }
   }
   if (process.env.STABILITY_API_KEY) {
     try {
@@ -497,7 +596,17 @@ async function handleImageMode(req, res, body, mode, email) {
 
   const fails = [];
   try {
-    // 1) OpenAI images/edits (melhor para manter o rosto e escrever texto)
+    if (tubexGeminiPreferred()) {
+      try {
+        const image = await tubexGeminiImage(finalPrompt, img);
+        console.log('✅ thumb', mode, 'gemini flash-lite ok');
+        return res.status(200).json({ success: true, images: [image], mode, engine: 'gemini' });
+      } catch (e) {
+        fails.push('gemini=' + e.message);
+        console.warn('⚠️ Gemini thumbnail edit falhou; usando fallback:', e.message);
+      }
+    }
+    // 1) OpenAI images/edits (fallback de compatibilidade/qualidade)
     try {
       const images = await tubexOpenAIEdit(img, finalPrompt);
       console.log("✅ thumb", mode, "openai ok");
@@ -507,6 +616,18 @@ async function handleImageMode(req, res, body, mode, email) {
       console.error("❌ OpenAI edits:", e.message);
       if (/safety|moderation|content_policy/i.test(e.message)) {
         return res.status(400).json({ success: false, error: "safety_blocked", detail: tubexClean(e.message, 200) });
+      }
+    }
+
+    // 1b) Gemini como reserva (só em "auto" e com GEMINI_API_KEY)
+    if (tubexGeminiAsFallback()) {
+      try {
+        const image = await tubexGeminiImage(finalPrompt, img);
+        console.log('✅ thumb', mode, 'gemini (reserva) ok');
+        return res.status(200).json({ success: true, images: [image], mode, engine: 'gemini' });
+      } catch (e) {
+        fails.push('gemini=' + e.message);
+        console.warn('⚠️ Gemini thumbnail edit (reserva) falhou:', e.message);
       }
     }
 
@@ -557,15 +678,22 @@ async function tubexReadError(r) {
   return `http_${r.status} ${tubexClean(msg, 220)}`.trim();
 }
 
-async function tubexOpenAIEdit(img, prompt) {
-  if (!process.env.OPENAI_API_KEY) throw new Error("sem_chave");
+// 1536x1024 (3:2) vira 16:9 na extensão cortando ~8% em cima e embaixo.
+function tubexThumbCropNote(size) {
+  return size === "1536x1024"
+    ? "\nCANVAS NOTE: the canvas is 3:2 but it will be center-cropped to 16:9 (about 8% removed at the top and 8% at the bottom). Keep every face, subject and text line inside the central 16:9 band, with extra margin from the top and bottom edges."
+    : "";
+}
+
+async function tubexOpenAIEditOnce(img, prompt, model, quality) {
   const form = new FormData();
-  form.append("model", tubexThumbImageModel());
-  form.append("prompt", String(prompt).slice(0, 3800));
+  form.append("model", model);
+  const size = tubexThumbOutputSizeFor(model);
+  const cropNote = tubexThumbCropNote(size);
+  form.append("prompt", String(prompt).slice(0, 3800 - cropNote.length) + cropNote);
   form.append("image", new Blob([img.buf], { type: img.type }), `thumb.${img.ext}`);
-  form.append("size", tubexThumbOutputSize());
-  form.append("quality", "high");
-  // gpt-image-2 processa imagens de entrada em alta fidelidade por padrão.
+  form.append("size", size);
+  form.append("quality", quality);
   form.append("output_format", "jpeg");
   form.append("output_compression", "88");
   form.append("n", "1");
@@ -576,9 +704,49 @@ async function tubexOpenAIEdit(img, prompt) {
   });
   if (!r.ok) throw new Error(await tubexReadError(r));
   const data = await r.json().catch(() => ({}));
+  tubexThumbLogUsage("edit", model, quality, data?.usage);
   const images = (data?.data || []).map(x => x?.b64_json ? `data:image/jpeg;base64,${x.b64_json}` : null).filter(Boolean);
   if (!images.length) throw new Error("openai_empty");
   return images;
+}
+
+async function tubexOpenAIEdit(img, prompt) {
+  if (!process.env.OPENAI_API_KEY) throw new Error("sem_chave");
+  const model = tubexThumbImageModel();
+  try {
+    return await tubexOpenAIEditOnce(img, prompt, model, tubexThumbQuality());
+  } catch (e) {
+    if (!tubexThumbShouldRetrySafe(model, e.message)) throw e;
+    console.warn("⚠️ thumb edit: modelo", model, "recusou; tentando", TUBEX_THUMB_SAFE_MODEL, e.message);
+    return await tubexOpenAIEditOnce(img, prompt, TUBEX_THUMB_SAFE_MODEL, "medium");
+  }
+}
+
+async function tubexOpenAIGenerateOnce(prompt, n, model, quality) {
+  const r = await fetch("https://api.openai.com/v1/images/generations", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${process.env.OPENAI_API_KEY}` },
+    body: JSON.stringify({ model, prompt: prompt + tubexThumbCropNote(tubexThumbOutputSizeFor(model)), size: tubexThumbOutputSizeFor(model), quality, output_format: "jpeg", output_compression: 88, n })
+  });
+  if (!r.ok) throw new Error(await tubexReadError(r));
+  const data = await r.json().catch(() => ({}));
+  tubexThumbLogUsage("generate", model, quality, data?.usage);
+  const images = (data.data || []).map(img => img?.b64_json ? `data:image/jpeg;base64,${img.b64_json}` : null).filter(Boolean);
+  if (!images.length) throw new Error("openai_empty");
+  console.log("✅ OpenAI thumbnail OK:", images.length, model, quality, tubexThumbOutputSizeFor(model));
+  return images;
+}
+
+async function tubexOpenAIGenerate(prompt, n = 1) {
+  if (!process.env.OPENAI_API_KEY) throw new Error("sem_chave");
+  const model = tubexThumbImageModel();
+  try {
+    return await tubexOpenAIGenerateOnce(prompt, n, model, tubexThumbQuality());
+  } catch (e) {
+    if (!tubexThumbShouldRetrySafe(model, e.message)) throw e;
+    console.warn("⚠️ thumb: modelo", model, "recusou; tentando", TUBEX_THUMB_SAFE_MODEL, e.message);
+    return await tubexOpenAIGenerateOnce(prompt, n, TUBEX_THUMB_SAFE_MODEL, "medium");
+  }
 }
 
 async function tubexStabilityText(prompt) {

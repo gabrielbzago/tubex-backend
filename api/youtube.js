@@ -1,4 +1,5 @@
 import { requireUser } from "./_auth.js";
+import { kwBaseObserve, kwBaseLookup, kwBaseCron } from "./_kw-volume-base.js"; // [kw-base 2026-12-10]
 
 // =========================================================
 // 🔎 KEYWORD SEARCH INTEREST — FREE / TRANSPARENT MODE
@@ -920,6 +921,8 @@ export default async function handler(req, res) {
   const oauthMode = String(req.query?.oauth || routeUrl.searchParams.get("oauth") || "");
   if (mcpMode === "1") return tubexMcpHandler(req, res);
   if (oauthMode) return tubexMcpAuthHandler(req, res);
+  // [kw-base 2026-12-10] Cron diário da base de volume (protegido por CRON_SECRET).
+  if (String(req.query?.kwcron || routeUrl.searchParams.get("kwcron") || "") === "1") return kwBaseCron(req, res);
 
   // =========================
   // 🔥 CORS
@@ -1055,6 +1058,13 @@ const accessToken =
     const keyword = body?.keyword?.trim();
     const mode = body?.mode || "seo";
     const videoId = body?.videoId;
+
+    // [kw-base 2026-12-10] Volume da base própria para vários termos (Keyword Explorer).
+    // Desligado sem TUBEX_KW_BASE=1; em erro devolve vazio, nunca 500.
+    if (mode === "volume_base") {
+      const out = await kwBaseLookup({ terms: body?.terms, region: body?.region });
+      return res.status(200).json({ ...out, mode: "volume_base" });
+    }
 
 
     // =========================================================
@@ -4714,9 +4724,20 @@ const monthlyGoogleSearches = keywordVolume?.google?.available
   ? Number(keywordVolume.google.monthlySearches)
   : null;
 
+// [kw-base 2026-12-10] Base própria de volume: grava a busca (só o termo, sem e-mail)
+// e devolve o volume da base. Campo NOVO; não entra em volume/competição/nota.
+// Desligado sem TUBEX_KW_BASE=1. Erro ou lentidão (>1,2 s) → null, a busca segue igual.
+let volumeBase = null;
+if (mode === "seo") {
+  try {
+    volumeBase = await kwBaseObserve({ keyword, items, totalResults, region: body?.region });
+  } catch {}
+}
+
 const responseData = {
 
     success: true,
+    volumeBase,
     keywordVolume,
     // Absolute monthly searches come only from the configured provider.
     // The internal TubeX 0–100 demand score remains a separate proprietary index.

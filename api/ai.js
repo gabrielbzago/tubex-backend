@@ -4949,7 +4949,9 @@ async function tubexAiCascade(opts) {
   const groqMaxTokens = tubexGroqFitTokens(messages, baseTokens + extra, baseTokens);
   if (env("GROQ_API_KEY")) {
     // 120b primeiro: o 20b dava títulos e descrições genéricos (03/12/2026).
-    for (const model of ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]) {
+    // cw_* (Creator Workspace): o 20b entendia mal pedidos longos e gerava títulos/roteiros
+    // fracos; nessas tarefas quem falha no 120b vai direto ao próximo provedor (10/12/2026).
+    for (const model of (opts.skipSmallGroq ? ["openai/gpt-oss-120b"] : ["openai/gpt-oss-120b", "openai/gpt-oss-20b"])) {
       attempts.push({
         provider: "groq", model, timeout: 30000,
         url: "https://api.groq.com/openai/v1/chat/completions", key: env("GROQ_API_KEY"),
@@ -5344,15 +5346,118 @@ function cwChannelBlock(p) {
   const ch = p.channel && typeof p.channel === "object" ? p.channel : {};
   const titles = cwList(ch.recentTitles, 12, 120);
   if (!ch.title && !titles.length) return "";
-  return `CANAL DO CRIADOR (só para calibrar tom e nível do público; nunca troque o tema por causa disto)
+  return `CANAL DO CRIADOR (só para calibrar tom, idioma e nível do público; nunca troque o tema por causa disto)
 Nome: ${cwLine(ch.title, 80) || "não informado"}
 ${ch.subscribers ? `Inscritos: ${Number(ch.subscribers) || 0}\n` : ""}${titles.length ? `Títulos recentes:\n${titles.map((t) => `- ${t}`).join("\n")}` : ""}`;
 }
 
-const CW_STYLE_RULES = `ESCRITA
-- Português do Brasil natural, como um criador brasileiro forte fala. Nada de tradução literal do inglês.
+function cwStyleRules(lang) {
+  const idioma = lang
+    ? `- IDIOMA DO CONTEÚDO: ${lang.native}. Todo texto que o público vai ler ou ouvir (títulos, falas, ganchos, descrições, tags, hashtags, capítulos, comentário) sai em ${lang.native} natural, como um criador nativo forte fala, para o público desse idioma. Nada de português nem de tradução literal. As chaves do JSON continuam como estão.`
+    : "- Português do Brasil natural, como um criador brasileiro forte fala. Nada de tradução literal do inglês.";
+  return `ESCRITA
+${idioma}
 - Não invente estatísticas, preços, nomes, datas, estudos ou casos reais. Se um número concreto ajudaria, escreva [inserir dado real].
 - Nada de markdown, emojis em excesso ou explicações fora do JSON.`;
+}
+
+// ---------- idioma do CONTEÚDO do Workspace (10/12/2026) ----------
+// Cliente Expert cancelou: escreve em português, mas o canal é em espanhol; pediu
+// "em espanhol" várias vezes e os prompts forçavam pt-BR. O idioma do conteúdo
+// é decidido assim: pedido explícito > assunto escrito em outro idioma > títulos do
+// canal claramente em outro idioma > idioma do usuário (tubexLang) > pt-BR.
+// Automático (sem pedido explícito) só troca para es/fr/it/de, nunca para inglês.
+// Qualquer erro aqui = pt-BR/tubexLang, igual antes (fail-open).
+const CW_LANG_HINTS = {
+  pt: { words: ["não","nao","você","voce","vocês","do","da","dos","das","em","na","nas","um","uma","é","com","isso","muito","também","seu","sua","seus","suas","meu","minha","são","até","pra","ninguém","coisas","melhor","fazer","ganhar","dinheiro","quando","agora","hoje","jeito","sem","mais","pelo","pela"], chars: /[ãõç]|ções|ção\b/gi },
+  es: { words: ["el","los","las","del","y","es","con","esto","muy","su","sus","mi","mis","hacer","pero","lo","al","hoy","así","nadie","dinero","mejor","cosas","hasta","usted","ganar","cuando","ahora","sin","más","cómo","qué","porqué","nuevo","nueva","año","años","aquí","hay","ya","eso","ese","esa","también","en","la","está","te","tu","tus","cuánto","dónde","nunca","cada","vas","puedes","debes","hacerlo","gratis","fácil","rápido"], chars: /[ñ¿¡]|ción\b|ciones\b/gi },
+  fr: { words: ["des","du","et","est","une","pour","avec","pas","qui","dans","ce","je","vous","nous","très","comment","pourquoi","sur","mon","votre","sont","c'est"], chars: /[èëœ]|\bl'\w|\bd'\w/gi },
+  it: { words: ["il","gli","della","dei","delle","per","che","questo","questa","perché","molto","anche","nel","nella","alla","come","fare","soldi","migliore","oggi","senza","più"], chars: /zione\b|zioni\b/gi },
+  de: { words: ["der","die","und","ist","nicht","ein","eine","mit","für","auf","wie","warum","ich","sie","wir","sehr","auch","mein","dein","ohne","heute","besser","geld"], chars: /[äöüß]/gi }
+};
+
+function cwGuessLang(text) {
+  const t = String(text || "").toLowerCase();
+  if (t.replace(/[^a-zà-ÿ]/g, "").length < 12) return null;
+  const tokens = t.split(/[^a-zà-ÿ']+/).filter(Boolean);
+  const scores = {};
+  for (const [code, h] of Object.entries(CW_LANG_HINTS)) {
+    const set = new Set(h.words);
+    let sc = 0;
+    for (const tok of tokens) if (set.has(tok)) sc += 1;
+    sc += 2 * ((t.match(h.chars) || []).length);
+    scores[code] = sc;
+  }
+  const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+  const [best, bestSc] = ranked[0];
+  const second = ranked[1][1];
+  if (bestSc < 3 || bestSc < second * 2) return null;
+  return best;
+}
+
+const CW_LANG_NAMES = [
+  { code: "es", re: "espanhol|espanol|español|castelhano|castellano|spanish|espagnol|spagnolo" },
+  { code: "en", re: "ingl[eê]s|english|ingl[eé]s" },
+  { code: "fr", re: "franc[eê]s|french|fran[cç]ais" },
+  { code: "it", re: "italiano|italian" },
+  { code: "de", re: "alem[aã]o|german|deutsch" },
+  { code: "pt-PT", re: "portugu[eê]s de portugal|portugu[eê]s europeu|pt-pt" },
+  { code: "pt", re: "portugu[eê]s(?: do brasil| brasileiro)?|pt-br" }
+];
+
+// Pedido explícito de idioma ("em espanhol", "meu canal é em espanhol", "idioma: español").
+// Nos campos de instrução basta "em espanhol"; no assunto precisa de uma forma mais clara,
+// para "50 palavras em espanhol" (aula de espanhol para brasileiros) não trocar o idioma.
+function cwExplicitLang(p) {
+  const instr = [p.notes, p.details, p.audience, p.goal, p.tone, p.cta].map((v) => String(v || "")).join(" \n ").toLowerCase();
+  const topic = [p.topic, p.keyword, p.title].map((v) => String(v || "")).join(" \n ").toLowerCase();
+  for (const { code, re } of CW_LANG_NAMES) {
+    const loose = new RegExp(`(?:\\b(?:em|en|in|no|na|al|ao)\\s+(?:${re})\\b|\\b(?:idioma|l[ií]ngua|language|lengua)\\s*(?:[:=]|é|e|do canal|del canal)?\\s*(?:${re})\\b|\\b(?:p[uú]blico|audi[eê]ncia|audiencia)\\s+(?:que fala|de l[ií]ngua|hablante de|que habla)\\s+(?:${re}))`, "i");
+    const strict = new RegExp(`\\b(?:canal|channel|v[ií]deo|roteiro|guion|gui[oó]n|t[ií]tulos?|conte[uú]do|contenido|texto|escreva|escribe|gere|genera|fa[cç]a|responda|responde|quero|quiero)\\b[^.\\n]{0,40}\\b(?:em|en|in)\\s+(?:${re})\\b`, "i");
+    if (loose.test(instr) || strict.test(topic)) return code;
+  }
+  if (/\b(?:p[uú]blico|audi[eê]ncia|canal)\s+(?:hispano|hisp[aâ]nico|hispanohablante|latino-?americano|latam)\b/i.test(instr)) return "es";
+  return null;
+}
+
+function cwContentLanguage(p, body) {
+  const fallback = tubexUserLanguage(body);
+  try {
+    const pick = (code) => (code === "pt" ? null : (TUBEX_USER_LANGS[code] || null));
+    const explicit = cwExplicitLang(p);
+    if (explicit) return { lang: pick(explicit), source: "pedido" };
+    const auto = new Set(["es", "fr", "it", "de"]);
+    const typed = cwGuessLang([p.topic, p.title, p.keyword].filter(Boolean).join(". "));
+    if (typed && auto.has(typed)) return { lang: pick(typed), source: "assunto" };
+    const titles = cwList(p.channel?.recentTitles, 12, 120);
+    if (titles.length >= 3) {
+      const counts = {};
+      for (const t of titles) { const g = cwGuessLang(t); if (g) counts[g] = (counts[g] || 0) + 1; }
+      // Títulos curtos quase não têm palavras de ligação: decide pelo conjunto e
+      // confere título a título que não há português no canal.
+      const joined = cwGuessLang(titles.join(". "));
+      const detected = Object.values(counts).reduce((a, b) => a + b, 0);
+      const same = joined ? (counts[joined] || 0) : 0;
+      if (joined && auto.has(joined) && same >= 2 && same >= detected * 0.6 && (counts.pt || 0) <= 1) {
+        return { lang: pick(joined), source: "canal" };
+      }
+    }
+  } catch { /* fail-open: idioma de antes */ }
+  return { lang: fallback, source: fallback ? "usuario" : "padrao" };
+}
+
+// Palavras de conteúdo (para ver se dois textos falam do mesmo assunto).
+function cwContentWords(text) {
+  const stop = new Set(["como","para","pelo","pela","com","sem","que","uma","uns","umas","dos","das","nos","nas","por","mais","muito","seu","sua","isso","esse","essa","este","esta","você","voce","video","vídeo","videos","vídeos","the","and","for","con","los","las","del","por","para","una","este","esta","más"]);
+  return new Set(String(text || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .split(/[^a-z0-9]+/).filter((w) => w.length >= 4 && !stop.has(w)).map((w) => w.slice(0, 6)));
+}
+function cwRelated(a, b) {
+  const A = cwContentWords(a), B = cwContentWords(b);
+  if (!A.size || !B.size) return true; // sem como comparar: mantém (comportamento de antes)
+  for (const w of A) if (B.has(w)) return true;
+  return false;
+}
 
 const CW_TITLE_STRATEGIES = {
   equilibrado: "EQUILIBRADO: metade dos títulos com foco em busca (palavra-chave natural no começo) e metade com foco em recomendação (emoção e curiosidade).",
@@ -5378,24 +5483,36 @@ function cwScriptWords(p) {
   return Math.max(350, Math.min(1700, Math.round(minutes * 140)));
 }
 
-function cwBuildRequest(tipo, p) {
+function cwBuildRequest(tipo, p, lang = null) {
   const channel = cwChannelBlock(p);
   const isShorts = p.format === "shorts";
-  const audience = cwLine(p.audience, 160);
-  const topic = cwLine(p.topic || p.keyword || p.title, 200);
+  const audience = cwLine(p.audience, 200);
+  // 10/12/2026: o assunto era cortado em 200 caracteres; quem descrevia o pedido em
+  // detalhe perdia o fim (público, idioma, restrições).
+  const topic = cwLine(p.topic || p.keyword || p.title, 600);
+  const CW_STYLE_RULES = cwStyleRules(lang);
+  const market = lang ? `YouTube para o público que fala ${lang.native}` : "YouTube Brasil";
+  const langLine = lang ? `IDIOMA DO VÍDEO: ${lang.native} (todo o conteúdo final sai nesse idioma, mesmo que o pedido esteja em português)\n` : "";
+  const examplesNote = lang ? `\nOs exemplos acima estão em português só para mostrar a estrutura. Escreva os títulos em ${lang.native}, com expressões naturais desse público.\n` : "";
+  const understand = `COMO LER O PEDIDO
+- O criador escreve em linguagem livre e às vezes mistura assunto com instruções ("quero...", "meu canal é...", "não quero..."). Separe o ASSUNTO REAL do vídeo das INSTRUÇÕES e siga todas as instruções.
+- Se algo do pedido for ambíguo, escolha a leitura mais provável para um criador desse tema; nunca troque o assunto por um tema vizinho mais fácil.
+- Use os detalhes concretos que ele deu (nomes, números, lugar, produto, público). Eles valem mais que ideias genéricas.`;
 
   if (tipo === "cw_ideas") {
     const avoid = cwList(p.avoid, 12, 120);
     return {
-      maxTokens: 1700, temperature: 0.85, reasoningEffort: "medium", extraTokens: 1500, openAiModel: "gpt-4.1-mini",
-      system: "Você é diretor de conteúdo de canais grandes do YouTube Brasil. Gera pautas que viram vídeos com muitas visualizações: ângulos novos, gancho forte e promessa honesta. Responde só JSON válido.",
-      user: `TEMA OBRIGATÓRIO (todas as ideias são sobre ele, sem mudar de nicho): ${topic}
-FORMATO: ${isShorts ? "Shorts (até 60 segundos)" : "vídeo longo"}
+      maxTokens: 1900, temperature: 0.85, reasoningEffort: "medium", extraTokens: 1500, openAiModel: "gpt-4.1-mini",
+      system: `Você é diretor de conteúdo de canais grandes do ${market}. Entende exatamente o que o criador pediu e gera pautas que viram vídeos com muitas visualizações: ângulos novos, gancho forte e promessa honesta. Responde só JSON válido.`,
+      user: `PEDIDO / TEMA OBRIGATÓRIO (todas as ideias são sobre ele, sem mudar de nicho): ${topic}
+${langLine}FORMATO: ${isShorts ? "Shorts (até 60 segundos)" : "vídeo longo"}
 ${audience ? `PÚBLICO: ${audience}\n` : ""}${cwLine(p.goal, 160) ? `OBJETIVO DO CRIADOR: ${cwLine(p.goal, 160)}\n` : ""}${avoid.length ? `NÃO REPITA estas ideias já geradas:\n${avoid.map((t) => `- ${t}`).join("\n")}\n` : ""}
 ${channel}
 
+${understand}
+
 TAREFA
-Pense em silêncio em 12 pautas e entregue as 6 mais fortes, cada uma com um ângulo diferente: erro comum, mito x verdade, método com nome, comparação, história/caso, novidade, pergunta que o público já fez, desafio/teste.
+Primeiro escreva em "entendimento" (1 frase) qual é o assunto real, para quem é e o que o criador pediu. Depois pense em silêncio em 12 pautas e entregue as 6 mais fortes, cada uma com um ângulo diferente: erro comum, mito x verdade, método com nome, comparação, história/caso, novidade, pergunta que o público já fez, desafio/teste.
 Para cada ideia:
 - "titulo": título final pronto para publicar, 40 a 65 caracteres (Shorts: até 50), sem dois-pontos, sem "Guia", "Descubra", "Dicas", "Tudo sobre", "Aprenda".
 - "angulo": o ângulo em poucas palavras.
@@ -5406,36 +5523,42 @@ Para cada ideia:
 
 ${CW_STYLE_RULES}
 
-Responda só: {"ideias":[{"titulo":"","angulo":"","gancho":"","porque":"","busca":"","dificuldade":""}]}`
+Responda só: {"entendimento":"","ideias":[{"titulo":"","angulo":"","gancho":"","porque":"","busca":"","dificuldade":""}]}`
     };
   }
 
   if (tipo === "cw_titles") {
     const strategy = CW_TITLE_STRATEGIES[p.strategy] || CW_TITLE_STRATEGIES.equilibrado;
     const avoid = cwList(p.avoid, 16, 120);
-    const keyword = cwLine(p.keyword, 100);
-    const current = cwLine(p.currentTitle, 120);
-    const details = cwBlock(p.details, 900);
+    const details = cwBlock(p.details, 1500);
+    // 10/12/2026: o Workspace manda o título/palavra-chave do vídeo ANTERIOR quando a
+    // pessoa troca de assunto; o modelo misturava os dois temas. Só usa se tiver relação.
+    const keywordRaw = cwLine(p.keyword, 100);
+    const keyword = keywordRaw && cwRelated(keywordRaw, `${topic} ${details}`) ? keywordRaw : "";
+    const currentRaw = cwLine(p.currentTitle, 120);
+    const current = currentRaw && cwRelated(currentRaw, `${topic} ${keyword} ${details}`) ? currentRaw : "";
     return {
-      maxTokens: 1800, temperature: 0.9, reasoningEffort: "medium", extraTokens: 1600,
+      maxTokens: 1900, temperature: 0.85, reasoningEffort: "medium", extraTokens: 1600,
       openAiModel: String(process.env.AI_TITLE_OPENAI_MODEL || "").trim() || "gpt-4.1-mini",
       openAiOnly: Boolean(String(process.env.AI_TITLE_OPENAI_MODEL || "").trim()),
-      system: "Você é o melhor redator de títulos do YouTube Brasil. Seus títulos têm CTR muito acima da média porque criam emoção e curiosidade sem mentir, no tom certo para o público de cada vídeo. Responde só JSON válido.",
-      user: `ASSUNTO DO VÍDEO (fonte da verdade; não mude de tema): ${topic}
-${keyword ? `PALAVRA-CHAVE PRINCIPAL: ${keyword}\n` : ""}${current ? `TÍTULO ATUAL (as opções precisam ser mais fortes que ele): ${current}\n` : ""}${details ? `O QUE O VÍDEO MOSTRA (fatos concretos para usar):\n${details}\n` : ""}FORMATO: ${isShorts ? "Shorts: até 50 caracteres, direto, uma ideia só" : "vídeo longo: 40 a 65 caracteres (o celular corta perto de 60)"}
+      system: `Você é o melhor redator de títulos do ${market}. Lê o pedido com atenção, entende o vídeo e escreve títulos com CTR muito acima da média porque criam emoção e curiosidade sem mentir, no tom certo para o público de cada vídeo. Responde só JSON válido.`,
+      user: `PEDIDO / ASSUNTO DO VÍDEO (fonte da verdade; não mude de tema): ${topic}
+${langLine}${keyword ? `PALAVRA-CHAVE PRINCIPAL: ${keyword}\n` : ""}${current ? `TÍTULO ATUAL (as opções precisam ser mais fortes que ele): ${current}\n` : ""}${details ? `O QUE O VÍDEO MOSTRA (fatos concretos para usar):\n${details}\n` : ""}FORMATO: ${isShorts ? "Shorts: até 50 caracteres, direto, uma ideia só" : "vídeo longo: 40 a 65 caracteres (o celular corta perto de 60)"}
 ${audience ? `PÚBLICO: ${audience}\n` : ""}ESTRATÉGIA: ${strategy}
 ${avoid.length ? `NÃO REPITA nem reescreva levemente estes títulos já gerados:\n${avoid.map((t) => `- ${t}`).join("\n")}\n` : ""}
 ${channel}
 
 ${TUBEX_TITLE_PATTERNS}
+${examplesNote}
+${understand}
 
 TAREFA
-1. Em silêncio, identifique o público, a dor ou desejo dele, a transformação que o vídeo entrega e o detalhe mais concreto do assunto.
+1. Escreva em "entendimento" (1 frase) o assunto real, o público, a dor ou desejo dele e o detalhe mais concreto do pedido. Todos os títulos precisam bater com esse entendimento.
 2. Escreva 14 títulos usando pelo menos 6 padrões diferentes da lista, todos dentro da estratégia pedida.
 3. Dê a cada um uma nota honesta de clique de 0 a 10 ("eu clicaria na hora no meio de 20 vídeos?"). Título que parece resumo, manual ou aula leva no máximo 4.
 4. Para cada um, diga em até 12 palavras por que funciona.
 
-Responda só: {"titulos":[{"titulo":"","padrao":"","porque":"","nota":0}]}`
+Responda só: {"entendimento":"","titulos":[{"titulo":"","padrao":"","porque":"","nota":0}]}`
     };
   }
 
@@ -5444,24 +5567,33 @@ Responda só: {"titulos":[{"titulo":"","padrao":"","porque":"","nota":0}]}`
     const words = cwScriptWords(p);
     const style = CW_SCRIPT_STYLES[p.style] || CW_SCRIPT_STYLES.tutorial;
     const tone = cwLine(p.tone, 60) || "próximo e confiante";
-    const must = cwBlock(p.notes, 1200);
+    const must = cwBlock(p.notes, 2000);
+    const kwRaw = cwLine(p.keyword, 100);
+    // Palavra-chave de outro vídeo (estado antigo do Workspace) puxava o roteiro para outro tema.
+    const scriptKeyword = kwRaw && cwRelated(kwRaw, `${title} ${must}`) ? kwRaw : "";
     const cta = cwLine(p.cta, 160) || "se inscrever e assistir ao próximo vídeo do canal";
     const blocks = isShorts ? "4 blocos curtos (gancho, desenvolvimento, virada, final com loop)" : words <= 600 ? "5 blocos" : words <= 1100 ? "6 a 7 blocos" : "7 a 9 blocos";
     return {
       // ~1,6 token por palavra em português + campos do JSON. Cabe no limite do Groq.
-      maxTokens: Math.min(4600, Math.round(words * 1.9) + 1100), temperature: 0.75,
-      reasoningEffort: "low", extraTokens: 1200, openAiModel: TUBEX_OPENAI_HEAVY_MODEL,
-      system: "Você é roteirista-chefe de canais grandes do YouTube Brasil. Escreve roteiros falados que prendem do primeiro ao último segundo e cumprem exatamente a promessa do título. Responde só JSON válido.",
+      maxTokens: Math.min(4800, Math.round(words * 1.9) + 1300), temperature: 0.7,
+      // Roteiros curtos cabem com raciocínio médio no limite do Groq; os longos ficam em low.
+      reasoningEffort: words <= 700 ? "medium" : "low", extraTokens: words <= 700 ? 1800 : 1200,
+      openAiModel: TUBEX_OPENAI_HEAVY_MODEL,
+      system: `Você é roteirista-chefe de canais grandes do ${market}. Entende o pedido do criador antes de escrever e entrega roteiros falados que prendem do primeiro ao último segundo, cumprem exatamente a promessa do título e seguem todas as instruções dele. Responde só JSON válido.`,
       user: `TÍTULO EXATO DO VÍDEO: ${title}
-${cwLine(p.keyword, 100) ? `PALAVRA-CHAVE: ${cwLine(p.keyword, 100)}\n` : ""}FORMATO: ${isShorts ? "Shorts vertical, até 60 segundos" : `vídeo longo de cerca de ${Math.round(words / 140)} minutos`}
+${langLine}${scriptKeyword ? `PALAVRA-CHAVE: ${scriptKeyword}\n` : ""}FORMATO: ${isShorts ? "Shorts vertical, até 60 segundos" : `vídeo longo de cerca de ${Math.round(words / 140)} minutos`}
 TAMANHO DA FALA: cerca de ${words} palavras no total (somando todos os campos "fala"). Não passe de ${Math.round(words * 1.15)}.
 ESTILO: ${style}
 TOM: ${tone}
 ${audience ? `PÚBLICO: ${audience}\n` : ""}CTA DESEJADO: ${cta}
-${must ? `PONTOS QUE O CRIADOR QUER NO VÍDEO (obrigatório usar):\n${must}\n` : ""}
+${must ? `PEDIDO E PONTOS DO CRIADOR (obrigatório seguir tudo; se ele pedir algo sobre idioma, tom, público ou estrutura, isso manda):\n${must}\n` : ""}
 ${channel}
 
+${understand}
+
 REGRAS DO ROTEIRO
+- Comece o JSON por "entendimento" (1 frase: assunto real, público e o que o criador pediu) e "promessa". O roteiro inteiro precisa cumprir os dois.
+- Conteúdo de verdade: cada bloco entrega algo útil e específico (passo, exemplo, explicação, demonstração). Nada de frases que serviriam para qualquer vídeo, nada de enrolação nem de repetir a mesma ideia com outras palavras.
 - Fidelidade total: cada bloco ajuda a cumprir a promessa do título. Se o título tem vários conceitos, todos aparecem de forma equilibrada.
 - Abertura: começa direto no gancho (nada de "fala, galera", "neste vídeo", "antes de começar se inscreva"). Nos primeiros 15 segundos diga o assunto com as palavras do título, a promessa e por que ficar até o fim.
 - Retenção: termine cada bloco abrindo o próximo (loop aberto), use exemplos concretos, troque o ritmo a cada 40-60 segundos, entregue pequenas recompensas ao longo do vídeo.
@@ -5479,7 +5611,7 @@ Também entregue:
 - "thumbnail": ideia de thumbnail coerente com o título (imagem + texto de até 4 palavras).
 - "comentarioFixado": comentário fixado que puxa conversa sobre o tema.
 
-Responda só: {"promessa":"","ganchos":[{"tipo":"","texto":""}],"blocos":[{"nome":"","tempo":"","fala":"","cena":""}],"cta":"","capitulos":[{"tempo":"","titulo":""}],"thumbnail":"","comentarioFixado":""}`
+Responda só: {"entendimento":"","promessa":"","ganchos":[{"tipo":"","texto":""}],"blocos":[{"nome":"","tempo":"","fala":"","cena":""}],"cta":"","capitulos":[{"tempo":"","titulo":""}],"thumbnail":"","comentarioFixado":""}`
     };
   }
 
@@ -5489,9 +5621,9 @@ Responda só: {"promessa":"","ganchos":[{"tipo":"","texto":""}],"blocos":[{"nome
     const script = cwBlock(p.script, 3500);
     return {
       maxTokens: 1400, temperature: 0.6, reasoningEffort: "medium", extraTokens: 1400, openAiModel: "gpt-4.1-mini",
-      system: "Você é especialista em SEO do YouTube Brasil e escreve descrições que ajudam o vídeo a ser encontrado e convencem a pessoa a assistir. Responde só JSON válido.",
+      system: `Você é especialista em SEO do ${market} e escreve descrições que ajudam o vídeo a ser encontrado e convencem a pessoa a assistir. Responde só JSON válido.`,
       user: `TÍTULO: ${title}
-${keyword ? `PALAVRA-CHAVE PRINCIPAL: ${keyword}\n` : ""}${script ? `ROTEIRO / CONTEÚDO DO VÍDEO (fonte dos fatos):\n${script}\n` : `NOTAS DO CRIADOR:\n${cwBlock(p.notes, 1200) || "Não fornecidas."}\n`}
+${langLine}${keyword ? `PALAVRA-CHAVE PRINCIPAL: ${keyword}\n` : ""}${script ? `ROTEIRO / CONTEÚDO DO VÍDEO (fonte dos fatos):\n${script}\n` : `NOTAS DO CRIADOR:\n${cwBlock(p.notes, 1200) || "Não fornecidas."}\n`}
 ${channel}
 
 TAREFA
@@ -5510,7 +5642,7 @@ Responda só: {"descricao":"","hashtags":[],"tags":[]}`
       maxTokens: 1400, temperature: 0.35, reasoningEffort: "medium", extraTokens: 1400, openAiModel: "gpt-4.1-mini",
       system: "Você é consultor de SEO e embalagem (título, thumbnail, descrição) do YouTube. Faz revisões diretas e acionáveis, sem enrolação. Responde só JSON válido.",
       user: `REVISE A EMBALAGEM DESTE VÍDEO ANTES DA PUBLICAÇÃO.
-TÍTULO: ${cwLine(p.title, 160) || "(vazio)"}
+${lang ? `O vídeo é em ${lang.native}: "tituloSugerido" e "primeiraLinha" saem em ${lang.native}; o resto da revisão também em ${lang.native}.\n` : ""}TÍTULO: ${cwLine(p.title, 160) || "(vazio)"}
 PALAVRA-CHAVE: ${cwLine(p.keyword, 100) || "(não definida)"}
 DESCRIÇÃO:
 ${cwBlock(p.description, 2500) || "(vazia)"}
@@ -5631,7 +5763,13 @@ async function tubexCreatorWorkspaceRoute(res, body, userKey, auth = null) {
     return res.status(429).json({ success: false, cw: 2, error: "daily_limit", limit: cwQuota.limit, plan: auth?.plan || "free", text: "" });
   }
 
-  const spec = cwBuildRequest(tipo, p);
+  let contentLang = { lang: tubexUserLanguage(body), source: "usuario" };
+  try { contentLang = cwContentLanguage(p, body); } catch { /* fail-open */ }
+  let spec = null;
+  try { spec = cwBuildRequest(tipo, p, contentLang.lang); } catch (e) {
+    console.warn("TubeX CW build falhou, usando prompt sem idioma", String(e?.message || e).slice(0, 120));
+  }
+  if (!spec) spec = cwBuildRequest(tipo, p, null);
   if (!spec) return res.status(400).json({ success: false, cw: 2, error: "cw_unknown_type", text: "" });
   const hasChannelData = Boolean(p.channel && (p.channel.title || (Array.isArray(p.channel.recentTitles) && p.channel.recentTitles.length)));
 
@@ -5647,7 +5785,8 @@ async function tubexCreatorWorkspaceRoute(res, body, userKey, auth = null) {
       openAiModel: spec.openAiModel,
       openAiMaxTokens: spec.maxTokens + 600,
       openAiOnly: Boolean(spec.openAiOnly),
-      lang: tubexUserLanguage(body),
+      skipSmallGroq: true,
+      lang: contentLang.lang,
       tag: tipo
     });
     if (!result) return { failed: true };
@@ -5671,8 +5810,8 @@ async function tubexCreatorWorkspaceRoute(res, body, userKey, auth = null) {
     if (!out.data) {
       return res.status(502).json({ success: false, cw: 2, error: "invalid_ai_response", text: "" });
     }
-    console.info("TubeX CW ok", tipo, out.provider);
-    return res.status(200).json({ success: true, cw: 2, tipo, provider: out.provider, data: out.data });
+    console.info("TubeX CW ok", tipo, out.provider, contentLang.lang?.code || "pt-BR", contentLang.source);
+    return res.status(200).json({ success: true, cw: 2, tipo, provider: out.provider, lang: contentLang.lang?.code || "pt-BR", data: out.data });
   } catch (error) {
     console.error("TubeX CW error", tipo, String(error?.message || error).slice(0, 200));
     return res.status(500).json({ success: false, cw: 2, error: "cw_internal_error", text: "" });

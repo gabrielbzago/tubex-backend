@@ -130,6 +130,10 @@ const titleFocus = String(body?.titleFocus || "seo").trim().toLowerCase();
 const userId = body?.userId || "guest";
 const channelId = body?.channelId || "no_channel";
 const tipo = body?.tipo || "";
+// v4.4.81: idioma do usuário (null = português do Brasil, igual antes).
+// Fica de fora: nicho (nomes fixos em português lidos pela extensão), tradução de
+// metadados (idiomas próprios) e Radar (trava de idioma própria).
+const tubexUserLang = ["niche", "translate_metadata", "channel_competitor_radar"].includes(String(tipo)) ? null : tubexUserLanguage(body);
 const youtube = body?.youtube || {};
 // v4.4.65: a extensão manda o título do roteiro em scriptTitle/youtube.title (nunca em
 // body.title). Sem isto o roteiro saía para um título vazio e a chave de cache
@@ -3291,7 +3295,7 @@ const editorCacheFingerprint = editorCachePayload
   .reduce((hash, char) => ((hash * 31) + char.charCodeAt(0)) >>> 0, 2166136261)
   .toString(36);
 
-const cacheKey =
+const cacheKeyBase =
 
 tipo === "tituloSEO" || tipo === "tituloSEO_panel"
 ? ["title_editor_v8", userId, normalizedKeyword, titleFocus, editorCacheFingerprint].join("|")
@@ -3365,6 +3369,8 @@ tipo === "tituloSEO" || tipo === "tituloSEO_panel"
     avgViews || 0
 
 ].join("|");
+// v4.4.81: resposta em outro idioma tem cache próprio (pt-BR mantém a chave antiga).
+const cacheKey = tubexUserLang ? cacheKeyBase + "|lang:" + tubexUserLang.code : cacheKeyBase;
 
 // procura cache
 const cached = global.__tubexCache.get(cacheKey);
@@ -3854,11 +3860,11 @@ Nunca responda superficialmente. Explique o problema, o motivo, ações concreta
 // Títulos e descrições do editor pedem só o texto final: a mensagem de "consultoria"
 // fazia o modelo de raciocínio (gpt-oss) gastar tokens pensando em explicações.
 const isEditorTextTask = /^titulo/i.test(tipo) || tipo === "descricao" || tipo === "descricao_editor";
-const requestMessages = [
+const requestMessages = tubexApplyUserLanguage([
   { role: "system", content: systemPrompt },
   ...((tipo === "growth_coach" || tipo === "translate_metadata" || isEditorTextTask) ? [] : [{ role: "system", content: consultantMessage }]),
   { role: "user", content: finalPrompt }
-];
+], tubexUserLang);
 const groqKey = String(process.env.GROQ_API_KEY || "").trim();
 const openAiKey = String(process.env.OPENAI_API_KEY || "").trim();
 const configuredTpm = Number(process.env.GROQ_TPM_LIMIT) || 6800;
@@ -3880,7 +3886,7 @@ if (tubexCascadeOn) {
     ? await tubexTitlePipeline({
         title: prompt, description: editorContext.description, tags: editorContext.tags,
         recommendationMode: tubexTitleRecommendation, count: tipo.endsWith("_panel") ? 1 : 4,
-        openAiModel: model
+        openAiModel: model, lang: tubexUserLang
       })
     : null;
   const cascadeResult = titlePipelineResult?.allFailed ? null : titlePipelineResult || await tubexAiCascade({
@@ -4930,7 +4936,7 @@ async function tubexAiFetch(url, init, timeoutMs) {
 async function tubexAiCascade(opts) {
   const startedAt = Date.now();
   const vault = new Map();
-  const messages = (opts.messages || []).map((m) => ({ role: m.role, content: tubexSanitizeText(m.content, vault) }));
+  const messages = tubexApplyUserLanguage(opts.messages || [], opts.lang || null).map((m) => ({ role: m.role, content: tubexSanitizeText(m.content, vault) }));
   const useJson = Boolean(opts.useJson);
   const sensitive = opts.sensitive !== false; // na dúvida, trata como dado de canal
   const baseTokens = Number(opts.maxTokens) || 1200;
@@ -5148,7 +5154,8 @@ async function tubexTitlePipeline(opts) {
     useJson: true, sensitive: false, temperature: 0.9, maxTokens: 900,
     reasoningEffort: "medium", extraTokens: 1600,
     openAiModel: openAiOnly || opts.openAiModel || "gpt-4o-mini", openAiMaxTokens: 1400,
-    openAiOnly: Boolean(openAiOnly)
+    openAiOnly: Boolean(openAiOnly),
+    lang: opts.lang || null
   };
   const focus = recommendation
     ? "RECOMENDAÇÃO (Início e Vídeos sugeridos): o título compete com 20 vídeos na tela de quem NÃO está procurando nada. Priorize emoção, curiosidade e tensão. A palavra-chave pode ficar no meio ou nem aparecer igual."
@@ -5640,6 +5647,7 @@ async function tubexCreatorWorkspaceRoute(res, body, userKey, auth = null) {
       openAiModel: spec.openAiModel,
       openAiMaxTokens: spec.maxTokens + 600,
       openAiOnly: Boolean(spec.openAiOnly),
+      lang: tubexUserLanguage(body),
       tag: tipo
     });
     if (!result) return { failed: true };
@@ -5669,4 +5677,52 @@ async function tubexCreatorWorkspaceRoute(res, body, userKey, auth = null) {
     console.error("TubeX CW error", tipo, String(error?.message || error).slice(0, 200));
     return res.status(500).json({ success: false, cw: 2, error: "cw_internal_error", text: "" });
   }
+}
+
+// ======================================================
+// 🌐 v4.4.81 — IDIOMA DO USUÁRIO NAS RESPOSTAS DE IA (09/12/2026)
+// A extensão manda body.tubexLang (idioma do navegador ou escolhido no menu).
+// Sem tubexLang, português ou idioma desconhecido: NADA muda (fail-open, igual antes).
+// Funções declaradas (hoisting): podem ser usadas dentro do handler acima.
+// ======================================================
+const TUBEX_USER_LANGS = {
+  "es":    { code: "es",    name: "espanhol",              native: "español",    rule: "Responde únicamente en español, con un tono natural de creador de YouTube hispanohablante." },
+  "en":    { code: "en",    name: "inglês",                native: "English",    rule: "Reply only in English, in the natural tone of a native YouTube creator." },
+  "fr":    { code: "fr",    name: "francês",               native: "français",   rule: "Réponds uniquement en français, avec le ton naturel d'un créateur YouTube natif." },
+  "it":    { code: "it",    name: "italiano",              native: "italiano",   rule: "Rispondi solo in italiano, con il tono naturale di un creator YouTube madrelingua." },
+  "de":    { code: "de",    name: "alemão",                native: "Deutsch",    rule: "Antworte ausschließlich auf Deutsch, im natürlichen Ton eines muttersprachlichen YouTube-Creators." },
+  "pt-PT": { code: "pt-PT", name: "português de Portugal", native: "português de Portugal", rule: "Responda apenas em português de Portugal (ortografia e expressões de Portugal)." }
+};
+
+function tubexUserLanguage(body) {
+  try {
+    const raw = String(body?.tubexLang || "").trim().toLowerCase().replace(/_/g, "-");
+    if (!raw) return null;
+    if (raw === "pt-pt") return TUBEX_USER_LANGS["pt-PT"];
+    const base = raw.split("-")[0];
+    if (base === "pt") return null; // português do Brasil = comportamento de sempre
+    return TUBEX_USER_LANGS[base] || null;
+  } catch { return null; }
+}
+
+const TUBEX_LANG_MARK = "IDIOMA OBRIGATÓRIO DA RESPOSTA";
+
+function tubexApplyUserLanguage(messages, lang) {
+  if (!lang || !Array.isArray(messages) || !messages.length) return messages;
+  try {
+    if (messages.some((m) => typeof m?.content === "string" && m.content.includes(TUBEX_LANG_MARK))) return messages;
+    const rule = `${TUBEX_LANG_MARK}: ${lang.name} (${lang.native}). Esta regra vale mais do que qualquer instrução anterior que peça português do Brasil ou "criador brasileiro". Escreva TODO o texto da resposta em ${lang.native}: títulos, descrições, tags, hashtags, roteiros, ganchos, análises, diagnósticos, dicas e todos os valores de texto do JSON. Escreva de forma natural para o público que fala ${lang.native}, sem tradução literal. Não traduza as chaves do JSON, não mude o formato pedido e mantenha números e métricas. Nomes de canais, marcas e títulos de vídeos citados entre aspas podem ficar no original.\n${lang.rule}`;
+    const out = messages.map((m) => ({ ...m }));
+    // Regra como a última mensagem de sistema (antes da do usuário) + lembrete no fim do pedido.
+    let lastSystem = -1;
+    out.forEach((m, i) => { if (m.role === "system") lastSystem = i; });
+    out.splice(lastSystem + 1, 0, { role: "system", content: rule });
+    for (let i = out.length - 1; i >= 0; i--) {
+      if (out[i].role === "user" && typeof out[i].content === "string") {
+        out[i].content = `${out[i].content}\n\n${TUBEX_LANG_MARK}: ${lang.native}. ${lang.rule}`;
+        break;
+      }
+    }
+    return out;
+  } catch { return messages; }
 }

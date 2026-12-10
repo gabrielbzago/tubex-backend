@@ -10,6 +10,12 @@ function tubexThumbOutputSize() {
 function tubexThumbOutputSizeFor(model) {
   // GPT Image 2 supports native 16:9 sizes in multiples of 16.
   // 1280x720 keeps the exact YouTube 16:9 target while avoiding unnecessary output pixels.
+  // [v4.4.87 2026-12-10] gpt-image-2.5/2.6 (sunburst/flare) também aceitam
+  // WIDTHxHEIGHT (múltiplos de 16). 1280x720 = tamanho da capa do YouTube,
+  // ~41% menos pixels que 1536x1024 (mais barato) e sem o canvas 3:2 que
+  // fazia a IA encolher a capa no meio de um fundo degradê.
+  // Se o modelo recusar o tamanho, o fallback para gpt-image-2 continua valendo.
+  if (/^gpt-image-2\.[56](?:$|-)/i.test(model)) return "1280x720";
   return /^gpt-image-2(?:$|-\d{4})/i.test(model) ? "1280x720" : "1536x1024";
 }
 
@@ -690,7 +696,8 @@ async function tubexOpenAIEditOnce(img, prompt, model, quality) {
   form.append("model", model);
   const size = tubexThumbOutputSizeFor(model);
   const cropNote = tubexThumbCropNote(size);
-  form.append("prompt", String(prompt).slice(0, 3800 - cropNote.length) + cropNote);
+  const fillNote = "\nOUTPUT: the result must BE the thumbnail itself, filling the entire canvas edge to edge. Never shrink the source image or place it as a smaller picture, card, mockup or frame on top of a plain or gradient background.";
+  form.append("prompt", String(prompt).slice(0, 3800 - cropNote.length - fillNote.length) + fillNote + cropNote);
   form.append("image", new Blob([img.buf], { type: img.type }), `thumb.${img.ext}`);
   form.append("size", size);
   form.append("quality", quality);

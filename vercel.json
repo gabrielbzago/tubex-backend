@@ -27,6 +27,10 @@
     {
       "source": "/api/google-token",
       "destination": "/api/api?google_token=1"
+    },
+    {
+      "source": "/api/tubex-kw-cron",
+      "destination": "/api/youtube?kwcron=1"
     }
   ],
   "headers": [
@@ -56,6 +60,10 @@
     {
       "path": "/api/tubex-channel-history-cron",
       "schedule": "15 4 * * *"
+    },
+    {
+      "path": "/api/tubex-kw-cron",
+      "schedule": "30 5 * * *"
     }
   ]
 }

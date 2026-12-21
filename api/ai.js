@@ -123,6 +123,19 @@ const editorContext = {
   description: String(editorContextInput.description || "").slice(0, 1800),
   tags: Array.isArray(editorContextInput.tags)
     ? [...new Set(editorContextInput.tags.map(tag => String(tag || "").trim()).filter(Boolean))].slice(0, 25)
+    : [],
+  // [títulos v2 2026-12-20] o que está ganhando views na busca deste assunto + títulos do canal
+  searchTerm: String(editorContextInput.searchTerm || "").slice(0, 100),
+  nicheVideos: Array.isArray(editorContextInput.nicheVideos)
+    ? editorContextInput.nicheVideos.slice(0, 12).map(v => ({
+        t: String(v?.t || "").replace(/\s+/g, " ").trim().slice(0, 120),
+        v: Math.max(0, Math.round(Number(v?.v) || 0)),
+        d: Math.max(0, Math.round(Number(v?.d) || 0)),
+        p: Math.max(0, Math.round(Number(v?.p) || 0))
+      })).filter(v => v.t)
+    : [],
+  channelTitles: Array.isArray(editorContextInput.channelTitles)
+    ? [...new Set(editorContextInput.channelTitles.map(x => String(x || "").replace(/\s+/g, " ").trim().slice(0, 120)).filter(Boolean))].slice(0, 10)
     : []
 };
 const titleFocus = String(body?.titleFocus || "seo").trim().toLowerCase();
@@ -133,7 +146,7 @@ const tipo = body?.tipo || "";
 // v4.4.81: idioma do usuário (null = português do Brasil, igual antes).
 // Fica de fora: nicho (nomes fixos em português lidos pela extensão), tradução de
 // metadados (idiomas próprios) e Radar (trava de idioma própria).
-const tubexUserLang = ["niche", "translate_metadata", "channel_competitor_radar"].includes(String(tipo)) ? null : tubexUserLanguage(body);
+const tubexUserLang = ["niche", "translate_metadata", "channel_competitor_radar", "comment_reply"].includes(String(tipo)) ? null : tubexUserLanguage(body);
 const youtube = body?.youtube || {};
 // v4.4.65: a extensão manda o título do roteiro em scriptTitle/youtube.title (nunca em
 // body.title). Sem isto o roteiro saía para um título vazio e a chave de cache
@@ -149,12 +162,17 @@ const userKey = userId !== "guest" ? userId : ip;
 if (/^cw_/.test(String(tipo))) {
   return tubexCreatorWorkspaceRoute(res, body, userKey, auth);
 }
+// v4.4.108: chat do Coach do painel único (rota própria, JSON próprio).
+if (String(tipo) === "coach_chat") {
+  return tubexCoachChatRoute(res, body, userKey, auth);
+}
 const tubexCascadeOn = await tubexAiCascadeEnabled();
 
 // ======================================================
 // 🔒 VALIDAÇÃO PROMPT
 // ======================================================
 const requiresPrompt = [
+  "comment_reply",
   "tituloSEO",
 "title_score",
   "tituloImpactante",
@@ -327,6 +345,7 @@ ${prompt}
 
 CONTEXTO DISPONÍVEL:
 ${editorContextText || "Nenhuma descrição ou tag adicional disponível."}
+${tubexTitleNicheBlock(editorContext)}
 
 COMO RACIOCINAR
 - Extraia o tema central, a intenção do espectador e a promessa que o título original já faz.
@@ -3215,6 +3234,29 @@ Responda exclusivamente com JSON válido: {"translations": {"<código do idioma>
 }
 
 // ======================================================
+// 💬 v4.4.105 — RESPOSTA A COMENTÁRIOS (o criador revisa e publica)
+// ======================================================
+if (tipo === "comment_reply") {
+  finalPrompt = `
+Escreva 3 sugestões de resposta do DONO DO CANAL para o comentário abaixo, no YouTube.
+
+${prompt}
+
+Regras:
+- Responda no MESMO IDIOMA do comentário (português do Brasil se o comentário for em português).
+- Siga o TOM PEDIDO: amigavel = caloroso e próximo; profissional = cordial e objetivo; divertido = leve, com humor respeitoso; curta = no máximo 1 frase; agradecer = foco em agradecer; explicar = responde a dúvida com clareza.
+- Soe humano, como um criador real. Nada de "Olá, prezado", nada de texto de robô, no máximo 1 emoji por resposta.
+- Se o comentário tiver uma pergunta, responda-a com base apenas no que foi dado. Se não houver informação para responder, diga com naturalidade que vai trazer isso num próximo vídeo ou peça mais detalhes. Nunca invente fatos, datas, preços ou links.
+- Use o primeiro nome do autor no máximo em 1 das 3 respostas.
+- Crítica: agradeça o retorno sem ser defensivo. Pedido de vídeo: valorize a ideia.
+- Comentário ofensivo, spam, golpe ou link suspeito: "responder": false e explique em "aviso" (ex.: melhor ocultar/denunciar); ainda assim dê respostas neutras e seguras.
+- Cada resposta com no máximo 400 caracteres. As 3 devem ser diferentes entre si.
+Responda exclusivamente com JSON válido:
+{"tipo_comentario": "duvida|elogio|critica|pedido|relato|spam|ofensivo|outro", "responder": true, "aviso": "", "respostas": [{"tom": "rótulo curto", "texto": "resposta"}]}
+`;
+}
+
+// ======================================================
 // ❌ INVALID TYPE
 // ======================================================
 
@@ -3378,6 +3420,7 @@ const cached = global.__tubexCache.get(cacheKey);
 // TTL por tipo
 const TTL = {
   growth_coach: 0,
+  comment_reply: 0,
   translate_metadata: 0,
   // Reevaluate every title request; never reuse a previous title's score.
   title_score: 0,
@@ -3649,6 +3692,10 @@ if (tipo === "growth_coach") {
   systemPrompt = `Você é um coach de crescimento de canais do YouTube. Use somente os dados recebidos, nunca invente métricas, e transforme as metas do criador em tarefas diárias realistas. Responda exclusivamente JSON válido.`;
 }
 
+if (tipo === "comment_reply") {
+  systemPrompt = `Você é o dono de um canal do YouTube respondendo comentários do seu público. Escreve de forma humana, breve e respeitosa, no idioma do comentário. Nunca inventa fatos. Responde exclusivamente JSON válido, sem markdown.`;
+}
+
 if (tipo === "translate_metadata") {
   systemPrompt = `Você é um tradutor profissional e especialista em SEO internacional para YouTube. Responda exclusivamente JSON válido, sem markdown.`;
 }
@@ -3808,6 +3855,10 @@ const maxTokens =
 
 ? 8000
 
+    : tipo === "comment_reply"
+
+        ? 900
+
     : tipo === "growth_coach"
 
         ? 2600
@@ -3847,6 +3898,8 @@ tipo === "video_analysis" ||
 
 tipo === "title_score" ||
 
+tipo === "comment_reply" ||
+
 tipo === "growth_coach" ||
 
 tipo === "translate_metadata";
@@ -3862,7 +3915,7 @@ Nunca responda superficialmente. Explique o problema, o motivo, ações concreta
 const isEditorTextTask = /^titulo/i.test(tipo) || tipo === "descricao" || tipo === "descricao_editor";
 const requestMessages = tubexApplyUserLanguage([
   { role: "system", content: systemPrompt },
-  ...((tipo === "growth_coach" || tipo === "translate_metadata" || isEditorTextTask) ? [] : [{ role: "system", content: consultantMessage }]),
+  ...((tipo === "growth_coach" || tipo === "translate_metadata" || tipo === "comment_reply" || isEditorTextTask) ? [] : [{ role: "system", content: consultantMessage }]),
   { role: "user", content: finalPrompt }
 ], tubexUserLang);
 const groqKey = String(process.env.GROQ_API_KEY || "").trim();
@@ -3886,6 +3939,7 @@ if (tubexCascadeOn) {
     ? await tubexTitlePipeline({
         title: prompt, description: editorContext.description, tags: editorContext.tags,
         recommendationMode: tubexTitleRecommendation, count: tipo.endsWith("_panel") ? 1 : 4,
+        niche: tubexTitleNicheBlock(editorContext),
         openAiModel: model, lang: tubexUserLang
       })
     : null;
@@ -3896,7 +3950,7 @@ if (tubexCascadeOn) {
     useJson,
     sensitive: !tubexPublicTipos.has(tipo),
     // Títulos/descrições pensam mais (medium): com "low" saíam genéricos.
-    reasoningEffort: (tipo === "title_score" || tipo === "niche") ? "low" : "medium",
+    reasoningEffort: (tipo === "title_score" || tipo === "niche" || tipo === "comment_reply") ? "low" : "medium",
     extraTokens: isEditorTextTask ? 2500 : 2000,
     openAiModel: model,
     openAiMaxTokens: maxTokens,
@@ -3920,7 +3974,7 @@ if (groqKey) {
           // Com 1200 fixos o raciocínio consumia tudo e a resposta vinha vazia
           // ("Não foi possível gerar os títulos"). Damos folga e pedimos raciocínio curto.
           max_completion_tokens: tubexGroqFitTokens(requestMessages, (Number(maxTokens) || 1200) + (isEditorTextTask ? 1000 : 1500), Number(maxTokens) || 1200),
-          reasoning_effort: (isEditorTextTask || tipo === "title_score" || tipo === "niche") ? "low" : "medium",
+          reasoning_effort: (isEditorTextTask || tipo === "title_score" || tipo === "niche" || tipo === "comment_reply") ? "low" : "medium",
           include_reasoning: false
         })
       });
@@ -5105,6 +5159,26 @@ PADRÃO DE QUALIDADE (obrigatório)
   return "";
 }
 
+// [títulos v2 2026-12-20] Bloco com os títulos que estão ganhando views na busca
+// do YouTube para o assunto do vídeo (lidos pela extensão, sem custo de API) e
+// títulos do próprio canal. Vazio quando a extensão antiga não manda nada.
+// TUBEX_TITLE_NICHE=0 desliga (volta ao prompt de antes).
+function tubexTitleNicheBlock(ec) {
+  try {
+    if (String(process.env.TUBEX_TITLE_NICHE || "").trim() === "0") return "";
+    const fmt = (n) => n >= 1e6 ? (n / 1e6).toFixed(1).replace(".0", "") + " mi" : n >= 1e3 ? Math.round(n / 1e3) + " mil" : String(n);
+    const parts = [];
+    const vids = Array.isArray(ec?.nicheVideos) ? ec.nicheVideos.filter(v => v && v.t) : [];
+    if (vids.length) {
+      parts.push(`TÍTULOS QUE ESTÃO GANHANDO VIEWS NA BUSCA DO YOUTUBE PARA "${String(ec.searchTerm || "").slice(0, 100)}" (dados reais, do mais forte para o mais fraco em views por dia; servem para entender o que este público clica, nunca para copiar):\n` +
+        vids.slice(0, 12).map(v => `- ${v.t} (${fmt(v.v)} views${v.d ? `, ${v.d} dias, ~${fmt(v.p)}/dia` : ""})`).join("\n"));
+    }
+    const own = Array.isArray(ec?.channelTitles) ? ec.channelTitles.filter(Boolean) : [];
+    if (own.length) parts.push("TÍTULOS DO PRÓPRIO CANAL (voz e estilo do criador; não repita nenhum):\n" + own.slice(0, 10).map(x => `- ${x}`).join("\n"));
+    return parts.length ? "\n" + parts.join("\n\n") + "\n" : "";
+  } catch { return ""; }
+}
+
 // ---------- criador de títulos em 2 etapas (só com a cascata ligada) ----------
 // Etapa 1: 12 candidatos com padrões de título de alto clique, cada um com nota própria.
 // Etapa 2: "editor-chefe" escolhe e reescreve os melhores com um checklist rígido.
@@ -5171,7 +5245,7 @@ ${description || "Não fornecida."}
 TAGS:
 ${tags || "Não fornecidas."}
 
-FOCO: ${focus}`;
+FOCO: ${focus}${opts.niche ? "\n" + opts.niche : ""}`;
 
   const step1 = await tubexAiCascade({
     ...common,
@@ -5183,8 +5257,8 @@ FOCO: ${focus}`;
 ${TUBEX_TITLE_PATTERNS}
 
 TAREFA
-1. Identifique em silêncio: o nicho e o público deste vídeo, que tipo de título performa nesse nicho no YouTube, a transformação ou experiência que o vídeo entrega, o fato mais surpreendente da descrição, o desejo ou a dor do público e o gancho do título atual.
-2. Escreva 12 títulos candidatos usando pelo menos 6 padrões diferentes da lista. Cada um deve conter um fato concreto do vídeo.
+1. Identifique em silêncio: o nicho e o público deste vídeo, que tipo de título performa nesse nicho no YouTube (se houver TÍTULOS QUE ESTÃO GANHANDO VIEWS, estude os 3 a 5 com mais views por dia: palavras que esse público usa, tamanho, tipo de promessa e emoção que se repetem), a transformação ou experiência que o vídeo entrega, o fato mais surpreendente da descrição, o desejo ou a dor do público e o gancho do título atual.
+2. Escreva 12 títulos candidatos usando pelo menos 6 padrões diferentes da lista. Cada um deve conter um fato concreto do vídeo. Use o que funciona nos vencedores do nicho, mas NUNCA copie nem troque só palavras de um título que já está na busca: o seu precisa se destacar ao lado deles. Se houver TÍTULOS DO PRÓPRIO CANAL, mantenha a voz do canal.
 3. Dê a cada um uma nota de clique honesta de 0 a 10 (10 = eu clicaria na hora no meio de 20 vídeos). Seja duro: título que parece resumo leva no máximo 4.
 
 Responda só: {"candidatos":[{"titulo":"...","padrao":1,"nota":0}]}` }
@@ -5220,6 +5294,8 @@ Escolha os ${count} com mais potencial de clique e REESCREVA cada um para ficar 
 - Combina com o nicho e o público deste vídeo e é mais forte que o título atual?
 - Cabe em 65 caracteres, sem dois-pontos e sem as palavras proibidas?
 - Os ${count} usam ângulos diferentes entre si?
+- Usa as palavras que este público realmente digita e clica (veja os títulos que estão ganhando views, se houver)?
+- Se destaca ao lado dos títulos que já estão na busca, sem parecer cópia de nenhum deles?
 Ordene do mais forte para o mais fraco.
 
 Responda só: {"titulos":["..."]}` }
@@ -5321,7 +5397,7 @@ async function tubexRadarTranslate(result, lang) {
 // Os tokens são dimensionados para o limite grátis do Groq (8K/min) não cortar
 // a resposta no meio. Resposta sempre { success, cw:2, tipo, data }.
 // Funções declaradas (hoisting): usadas no começo do handler.
-const CW_TIPOS = new Set(["cw_ideas", "cw_titles", "cw_script", "cw_description", "cw_seo_review"]);
+const CW_TIPOS = new Set(["cw_ideas", "cw_titles", "cw_script", "cw_description", "cw_seo_review", "cw_clips"]);
 
 function cwLine(value, max) {
   return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
@@ -5637,6 +5713,39 @@ Responda só: {"descricao":"","hashtags":[],"tags":[]}`
     };
   }
 
+  // v4.4.105: Gerador de Shorts. A extensão já calculou até 14 trechos candidatos
+  // (legenda + "Mais assistidos"); a IA só escolhe, apara e dá título/gancho.
+  if (tipo === "cw_clips") {
+    const code = String(p.lang || "").toLowerCase().split("-")[0];
+    const fala = code && code !== "pt" ? (TUBEX_USER_LANGS[code]?.native || code) : "português do Brasil";
+    const maxClips = Math.max(1, Math.min(15, Number(p.maxClips) || 5));
+    const cands = (Array.isArray(p.candidates) ? p.candidates : []).slice(0, 14).map((c) =>
+      `[${cwLine(c?.id, 8)}] ${Number(c?.start || 0).toFixed(1)}s → ${Number(c?.end || 0).toFixed(1)}s\n${cwBlock(c?.text, 700)}`).join("\n\n");
+    return {
+      maxTokens: 1800, temperature: 0.4, reasoningEffort: "medium", extraTokens: 1500, openAiModel: "gpt-4.1-mini",
+      sensitive: true,
+      system: "Você é editor de Shorts do YouTube, especialista em achar os trechos de vídeos longos que viralizam como Shorts. Responde só JSON válido.",
+      user: `ESCOLHA OS MELHORES TRECHOS PARA VIRAR SHORTS.
+Vídeo: "${cwLine(p.videoTitle, 160)}"${p.channel ? ` (canal ${cwLine(p.channel, 80)})` : ""}
+Idioma da fala: ${fala}. Títulos, ganchos e hashtags saem em ${fala}.
+
+TRECHOS CANDIDATOS (id, início → fim em segundos, fala transcrita):
+${cands}
+
+TAREFA
+Escolha até ${maxClips} trechos, do melhor para o pior. Um trecho bom para Short:
+- começa com uma frase que prende sozinha (pergunta, afirmação forte, número, conflito), sem depender do que veio antes;
+- entrega uma ideia completa e termina numa frase fechada;
+- tem 15 a 60 segundos.
+Descarte trechos que só fazem sentido com o resto do vídeo.
+Pode aparar o início/fim DENTRO do intervalo do candidato para cortar enrolação ("start"/"end" em segundos, dentro do intervalo).
+Para cada um: "titulo" (até 70 caracteres, forte para Shorts, sem clickbait mentiroso), "gancho" (até 40 caracteres, texto curto que aparece no topo nos 3 primeiros segundos), "hashtags" (3, específicas, a última é #shorts), "porque" (1 frase: por que esse trecho prende) e "nota" (0 a 100, potencial de viralizar como Short).
+Não invente nada que não esteja na fala.
+
+Responda só: {"clips":[{"id":"","start":0,"end":0,"titulo":"","gancho":"","hashtags":[],"porque":"","nota":0}]}`
+    };
+  }
+
   if (tipo === "cw_seo_review") {
     return {
       maxTokens: 1400, temperature: 0.35, reasoningEffort: "medium", extraTokens: 1400, openAiModel: "gpt-4.1-mini",
@@ -5715,6 +5824,22 @@ function cwNormalize(tipo, parsed, p) {
       tags: cwList(parsed.tags, 20, 60)
     };
   }
+  if (tipo === "cw_clips") {
+    const ids = new Set((Array.isArray(p.candidates) ? p.candidates : []).map((c) => String(c?.id || "")));
+    const seen = new Set();
+    const clips = (Array.isArray(parsed.clips) ? parsed.clips : []).map((c) => ({
+      id: cwLine(c?.id, 8).replace(/[\[\]]/g, ""),
+      start: Number(c?.start), end: Number(c?.end),
+      titulo: cwLine(c?.titulo, 100).replace(/^\s*(?:\d{1,2}[.)]\s+|[-*•]\s*)/, "").replace(/^["“”']+|["“”']+$/g, "").trim(), gancho: cwLine(c?.gancho, 60),
+      hashtags: cwList(c?.hashtags, 4, 40).map((h) => (h.startsWith("#") ? h : `#${h}`).replace(/\s+/g, "")),
+      porque: cwLine(c?.porque, 240), nota: Math.max(0, Math.min(100, Math.round(Number(c?.nota) || 0)))
+    })).filter((c) => {
+      if (!ids.has(c.id) || seen.has(c.id) || !c.titulo) return false;
+      seen.add(c.id);
+      return true;
+    }).slice(0, 15);
+    return clips.length ? { clips } : null;
+  }
   if (tipo === "cw_seo_review") {
     const items = (Array.isArray(parsed.itens) ? parsed.itens : []).map((i) => ({
       area: cwLine(i?.area, 50),
@@ -5733,6 +5858,10 @@ function cwNormalize(tipo, parsed, p) {
 
 async function tubexCreatorWorkspaceRoute(res, body, userKey, auth = null) {
   const tipo = String(body?.tipo || "");
+  if (tipo === "cw_transcribe") return tubexCwTranscribe(res, body, userKey);
+  if (tipo === "cw_clips" && !(Array.isArray(body?.cw?.candidates) && body.cw.candidates.length)) {
+    return res.status(400).json({ success: false, cw: 2, error: "cw_missing_candidates", text: "" });
+  }
   if (!CW_TIPOS.has(tipo)) {
     return res.status(400).json({ success: false, cw: 2, error: "cw_unknown_type", text: "" });
   }
@@ -5779,7 +5908,7 @@ async function tubexCreatorWorkspaceRoute(res, body, userKey, auth = null) {
       temperature: spec.temperature,
       maxTokens: spec.maxTokens,
       useJson: true,
-      sensitive: hasChannelData,
+      sensitive: hasChannelData || Boolean(spec.sensitive),
       reasoningEffort: spec.reasoningEffort,
       extraTokens: spec.extraTokens,
       openAiModel: spec.openAiModel,
@@ -5864,4 +5993,203 @@ function tubexApplyUserLanguage(messages, lang) {
     }
     return out;
   } catch { return messages; }
+}
+
+// ======================================================
+// 💬 v4.4.108 — COACH TUBEX (chat do painel único, 20/12/2026)
+// Pedido do Gabriel: TubeX igual ao vidIQ, com um chat de IA que conhece o canal
+// e leva às ferramentas. 1 mensagem = 1 chamada na cascata (Groq primeiro).
+// Cota por plano fica na extensão (Free 15/mês, Start 30/dia, Pro 100/dia);
+// aqui só a cota diária de IA do servidor (consumeQuota "ai") e limite de rajada.
+// Dados do canal são sensíveis: nunca vão para provedores grátis que treinam.
+// ======================================================
+const TUBEX_COACH_TOOLS = {
+  keyword_explorer: "Keyword Explorer: volume de busca, concorrência e nota de um termo (aceita query)",
+  outliers: "Outliers do Nicho: vídeos acima da média do canal no nicho (aceita query)",
+  trends: "Keyword Trends: assuntos subindo no Google Trends",
+  watchlist: "Watchlist de Concorrentes: alertas quando um concorrente dispara",
+  compare_channel: "Comparar Canal: seu canal lado a lado com outro",
+  keyword_safety: "Keyword polêmica: avisa se um termo pode limitar anúncios ou alcance",
+  daily_ideas: "Ideias do Dia: ideias com estimativa de views para o canal",
+  creator_workspace: "Creator Workspace: títulos, roteiro, descrição e calendário (aceita query com o tema)",
+  shorts_maker: "Gerador de Shorts: encontra os melhores trechos de um vídeo longo e transforma em Shorts",
+  thumb_preview: "Prévia de Thumbnail: ver a capa no feed real e comparar versões",
+  shorts_score: "Scorecard de Shorts: nota e checklist do Short no editor do Studio",
+  bulk: "Ferramentas em massa: tradução e descrições de vários vídeos no Studio",
+  abtest: "Teste A/B de capa e título no próprio vídeo",
+  audit: "Auditoria do Canal: nota de 0 a 100 e o que fazer para subir",
+  coach_plan: "Plano da semana: metas, plano de 7 dias e conquistas",
+  achievements: "Conquistas: selo da semana e marcos do canal",
+  radar: "Radar de Concorrentes: canais do micro-nicho comparados",
+  agency: "Central da Agência: multicanal e relatórios",
+  comment_reply: "Responder comentários com IA"
+};
+
+function coachLine(v, max) { return String(v ?? "").replace(/[\u0000-\u001F]+/g, " ").trim().slice(0, max); }
+
+async function tubexCoachChatRoute(res, body, userKey, auth = null) {
+  try {
+    const c = body?.chat && typeof body.chat === "object" ? body.chat : {};
+    const message = String(c.message || body?.prompt || "").trim().slice(0, 1200);
+    if (!message) return res.status(400).json({ success: false, error: "empty_message", text: "" });
+
+    global.__coachRate = global.__coachRate || {};
+    const now = Date.now();
+    const hits = (global.__coachRate[userKey] || []).filter((t) => now - t < 60000);
+    if (hits.length >= 8) return res.status(429).json({ success: false, error: "rate_limit", text: "" });
+    hits.push(now);
+    global.__coachRate[userKey] = hits;
+
+    const quota = await consumeQuota(auth, "ai");
+    if (!quota.allowed) return res.status(429).json({ success: false, error: "daily_limit", limit: quota.limit, plan: auth?.plan || "free", text: "" });
+
+    const ch = c.channel && typeof c.channel === "object" ? c.channel : null;
+    const page = c.page && typeof c.page === "object" ? c.page : null;
+    const allowed = (Array.isArray(c.tools) ? c.tools : Object.keys(TUBEX_COACH_TOOLS)).map(String).filter((t) => TUBEX_COACH_TOOLS[t]);
+    const toolList = (allowed.length ? allowed : Object.keys(TUBEX_COACH_TOOLS)).map((t) => `- ${t}: ${TUBEX_COACH_TOOLS[t]}`).join("\n");
+
+    let channelBlock = "Canal: não conectado (o criador ainda não conectou o canal do YouTube ao TubeX).";
+    if (ch && (ch.title || ch.id)) {
+      const vids = (Array.isArray(ch.videos) ? ch.videos : []).slice(0, 12).map((v) => {
+        const d = v?.publishedAt ? String(v.publishedAt).slice(0, 10) : "";
+        return `- "${coachLine(v?.title, 140)}" · ${Number(v?.views) || 0} views · ${Number(v?.likes) || 0} curtidas · ${Number(v?.comments) || 0} comentários · ${d}${v?.short ? " · Short" : ""}`;
+      }).join("\n");
+      channelBlock = `Canal: ${coachLine(ch.title, 120)}
+Inscritos: ${ch.subscribers == null ? "ocultos" : Number(ch.subscribers) || 0} · Views totais: ${Number(ch.views) || 0} · Vídeos: ${Number(ch.videoCount) || 0}
+Mediana de views por vídeo: ${Number(ch.medianViews) || 0} · Vídeos nos últimos 7 dias: ${Number(ch.uploads7) || 0} · nos últimos 28 dias: ${Number(ch.uploads28) || 0}${ch.auditScore != null ? `\nNota da Auditoria TubeX: ${Number(ch.auditScore)}/100` : ""}
+Últimos vídeos:
+${vids || "- nenhum vídeo público"}`;
+    }
+    let pageBlock = "";
+    if (page) {
+      const kind = coachLine(page.kind, 20);
+      if (kind === "video" && page.title) pageBlock = `O criador está assistindo agora ao vídeo "${coachLine(page.title, 200)}"${page.channel ? ` do canal ${coachLine(page.channel, 100)}` : ""}.`;
+      else if (kind === "search" && page.query) pageBlock = `O criador está na busca do YouTube pelo termo "${coachLine(page.query, 120)}".`;
+      else if (kind === "studio_video") pageBlock = `O criador está editando no YouTube Studio o vídeo "${coachLine(page.title, 200)}".`;
+      else if (kind === "channel" && page.channel) pageBlock = `O criador está na página do canal ${coachLine(page.channel, 100)}.`;
+    }
+
+    const system = `Você é o Coach do TubeX, um estrategista sênior de crescimento no YouTube que conversa com o criador dentro da extensão TubeX.
+Regras:
+- Use os números do canal recebidos. Seja específico para ESTE canal: cite títulos e números quando ajudar. Nunca invente métricas, resultados ou dados que não recebeu; se faltar dado, diga o que falta e como conseguir.
+- Respostas diretas e práticas, como um bom consultor no chat: comece pela resposta, depois os passos. Use listas curtas. Sem enrolação, sem "ótima pergunta".
+- Títulos que você sugerir precisam ter potencial real de clique para AQUELE vídeo/tema (nada de "Guia completo", "Descubra", "Tema: subtítulo").
+- Respeite as regras do YouTube: Shorts não contam para as 4.000 horas públicas de exibição; não prometa resultado garantido.
+- Quando uma ferramenta do TubeX ajudar o criador a executar o que você recomendou, sugira no máximo 2 em "actions". Só use ferramentas desta lista (campo tool = id exato):
+${toolList}
+- "query" só quando a ferramenta aceita query (um termo de busca curto, sem aspas). Senão, string vazia.
+- "suggestions": até 3 perguntas curtas (máx. 60 caracteres) que o criador pode fazer em seguida, escritas como se fosse ele perguntando.
+- Fale do TubeX como "o TubeX". Não fale de concorrentes do TubeX.
+Responda exclusivamente com JSON válido: {"reply": "texto em Markdown simples", "actions": [{"tool": "id", "label": "texto curto do botão", "query": ""}], "suggestions": ["..."]}`;
+
+    const history = (Array.isArray(c.history) ? c.history : []).slice(-12)
+      .map((m) => ({ role: m?.role === "assistant" ? "assistant" : "user", content: String(m?.content || "").slice(0, 1500) }))
+      .filter((m) => m.content.trim());
+    const messages = [
+      { role: "system", content: system },
+      { role: "system", content: `DADOS DO CANAL DO CRIADOR (fonte: YouTube Data API, conta do próprio criador):\n${channelBlock}${pageBlock ? `\n\nONDE O CRIADOR ESTÁ AGORA: ${pageBlock}` : ""}\nData de hoje: ${new Date().toISOString().slice(0, 10)}` },
+      ...history,
+      { role: "user", content: message }
+    ];
+
+    const run = () => tubexAiCascade({
+      messages, temperature: 0.6, maxTokens: 1400, useJson: true,
+      sensitive: true, reasoningEffort: "medium", extraTokens: 1600,
+      openAiModel: "gpt-4o-mini", openAiMaxTokens: 1400,
+      lang: tubexUserLanguage(body), tag: "coach_chat"
+    });
+    const parse = (result) => {
+      const content = String(result?.data?.choices?.[0]?.message?.content || "").trim();
+      if (!content) return null;
+      let j = null;
+      try { j = JSON.parse(content.replace(/^```(?:json)?/i, "").replace(/```$/, "").trim()); }
+      catch { const m = content.match(/\{[\s\S]*\}/); if (m) { try { j = JSON.parse(m[0]); } catch {} } }
+      if (!j || typeof j.reply !== "string" || !j.reply.trim()) return null;
+      const actions = (Array.isArray(j.actions) ? j.actions : [])
+        .filter((a) => a && TUBEX_COACH_TOOLS[String(a.tool)])
+        .slice(0, 2)
+        .map((a) => ({ tool: String(a.tool), label: coachLine(a.label, 50), query: coachLine(a.query, 100) }));
+      const suggestions = (Array.isArray(j.suggestions) ? j.suggestions : []).map((s) => coachLine(s, 80)).filter(Boolean).slice(0, 3);
+      return { reply: String(j.reply).trim().slice(0, 6000), actions, suggestions };
+    };
+
+    let result = await run();
+    if (!result) return res.status(503).json({ success: false, error: "ai_temporarily_unavailable", text: "" });
+    let data = parse(result);
+    if (!data) { const again = await run(); if (again) { const d2 = parse(again); if (d2) { data = d2; result = again; } } }
+    if (!data) return res.status(502).json({ success: false, error: "invalid_ai_response", text: "" });
+    console.info("TubeX coach_chat ok", result.provider);
+    return res.status(200).json({ success: true, tipo: "coach_chat", provider: result.provider, data, text: data.reply });
+  } catch (error) {
+    console.error("TubeX coach_chat error", String(error?.message || error).slice(0, 200));
+    return res.status(500).json({ success: false, error: "coach_internal_error", text: "" });
+  }
+}
+
+
+// ======================================================
+// 🎙 v4.4.105 — TRANSCRIÇÃO PARA O GERADOR DE SHORTS (cw_transcribe)
+// Só é usada quando o vídeo não tem legenda no YouTube. A extensão manda o
+// áudio em pedaços de 90 s (WAV 16 kHz mono, ~2,9 MB) para caber no limite de
+// 4,5 MB da Vercel. Groq whisper-large-v3-turbo (~US$0,04/hora); se falhar e
+// houver OPENAI_API_KEY, OpenAI whisper-1 (~US$0,36/hora).
+// Desligar: TUBEX_TRANSCRIBE_ENABLED=0. Não conta a cota diária de IA:
+// o limite de minutos por plano fica na extensão.
+// ======================================================
+async function tubexCwTranscribe(res, body, userKey) {
+  try {
+    if (String(process.env.TUBEX_TRANSCRIBE_ENABLED || "1") === "0") {
+      return res.status(503).json({ success: false, cw: 2, error: "transcribe_disabled", text: "" });
+    }
+    global.__cwTrRate = global.__cwTrRate || {};
+    const now = Date.now();
+    const hits = (global.__cwTrRate[userKey] || []).filter((t) => now - t < 60000);
+    if (hits.length >= 30) return res.status(429).json({ success: false, cw: 2, error: "rate_limit", text: "" });
+    hits.push(now);
+    global.__cwTrRate[userKey] = hits;
+
+    const p = body?.cw && typeof body.cw === "object" ? body.cw : {};
+    const b64 = String(p.audio || "");
+    if (!b64 || b64.length > 4400000) return res.status(400).json({ success: false, cw: 2, error: "audio_invalid", text: "" });
+    const mime = /^audio\/[a-z0-9.+-]+$/i.test(String(p.mime || "")) ? String(p.mime) : "audio/wav";
+    const ext = mime.includes("wav") ? "wav" : mime.includes("webm") ? "webm" : mime.includes("ogg") ? "ogg" : "mp3";
+    const buf = Buffer.from(b64, "base64");
+    const lang = /^[a-z]{2}$/.test(String(p.lang || "")) ? String(p.lang) : "";
+
+    const providers = [];
+    if (process.env.GROQ_API_KEY) providers.push({ name: "groq", url: "https://api.groq.com/openai/v1/audio/transcriptions", key: process.env.GROQ_API_KEY, model: process.env.TUBEX_TRANSCRIBE_MODEL || "whisper-large-v3-turbo" });
+    if (process.env.OPENAI_API_KEY) providers.push({ name: "openai", url: "https://api.openai.com/v1/audio/transcriptions", key: process.env.OPENAI_API_KEY, model: "whisper-1" });
+    if (!providers.length) return res.status(503).json({ success: false, cw: 2, error: "transcribe_unavailable", text: "" });
+
+    let data = null, used = "";
+    for (const pv of providers) {
+      try {
+        const form = new FormData();
+        form.append("file", new Blob([buf], { type: mime }), `audio.${ext}`);
+        form.append("model", pv.model);
+        form.append("response_format", "verbose_json");
+        form.append("timestamp_granularities[]", "word");
+        form.append("timestamp_granularities[]", "segment");
+        if (lang) form.append("language", lang);
+        const r = await fetch(pv.url, { method: "POST", headers: { Authorization: `Bearer ${pv.key}` }, body: form, signal: AbortSignal.timeout(55000) });
+        if (!r.ok) { console.warn("[transcribe] falhou", pv.name, r.status); continue; }
+        data = await r.json(); used = pv.name; break;
+      } catch (e) { console.warn("[transcribe] erro", pv.name, String(e?.message || e).slice(0, 120)); }
+    }
+    if (!data) return res.status(502).json({ success: false, cw: 2, error: "transcribe_failed", text: "" });
+
+    let words = (Array.isArray(data.words) ? data.words : []).map((w) => ({ s: +Number(w.start).toFixed(2), e: +Number(w.end).toFixed(2), w: String(w.word || "").trim() })).filter((w) => w.w && Number.isFinite(w.s));
+    if (!words.length && Array.isArray(data.segments)) {
+      for (const sg of data.segments) {
+        const parts = String(sg.text || "").trim().split(/\s+/).filter(Boolean);
+        const d = (Number(sg.end) - Number(sg.start)) / Math.max(1, parts.length);
+        parts.forEach((w, i) => words.push({ s: +(Number(sg.start) + i * d).toFixed(2), e: +(Number(sg.start) + (i + 1) * d).toFixed(2), w }));
+      }
+    }
+    console.info("[transcribe-cost]", used, Math.round(Number(p.seconds) || 0), "s");
+    return res.status(200).json({ success: true, cw: 2, tipo: "cw_transcribe", provider: used, data: { words, text: String(data.text || "").slice(0, 20000), language: String(data.language || "") } });
+  } catch (error) {
+    console.error("[transcribe] interno", String(error?.message || error).slice(0, 200));
+    return res.status(500).json({ success: false, cw: 2, error: "transcribe_internal", text: "" });
+  }
 }
